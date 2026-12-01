@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
-
 from .updates import AdamOptimizer, GDOptimizer, NormalizedGDOptimizer
 
 
@@ -163,17 +161,6 @@ def _validate_hom_map_gradient(value):
     return _validate_gradient_method(value, name="hom_map_gradient")
 
 
-def _supports_keyword(callable_obj, keyword):
-    try:
-        signature = inspect.signature(callable_obj)
-    except (TypeError, ValueError):
-        return False
-    return keyword in signature.parameters or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD
-        for param in signature.parameters.values()
-    )
-
-
 def _resolve_penalty_stepsize_rules(params):
     outer_rule = _validate_stepsize_rule(params.get("outer_stepsize_rule", params.get("stepsize_rule", "adaptive")))
     inner_rule = _validate_stepsize_rule(params.get("inner_stepsize_rule", "constant"))
@@ -192,12 +179,7 @@ def _resolve_penalty_min_lrs(params):
 
 def _resolve_first_order_lagrangian_gap_config(params, *, default_enabled):
     enabled = bool(params.get("check_first_order_lagrangian_gap", default_enabled))
-    threshold = float(
-        params.get(
-            "first_order_lagrangian_gap_threshold",
-            params.get("outer_first_order_gap_threshold", params["convergence_threshold"]),
-        )
-    )
+    threshold = float(params.get("first_order_lagrangian_gap_threshold", params["convergence_threshold"]))
     return enabled, threshold
 
 

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import torch
 
-from homopt.problems import normalize_constraint_violation
+from homopt.problems.evaluation import evaluate_parametric_constraint_violation
 
 
 def max_violation(problem, input_params, y):
-    residual = normalize_constraint_violation(problem.constraint_residual_xy(input_params, y, clip=False))
-    return residual.max(dim=1, keepdim=True)[0]
+    violation = evaluate_parametric_constraint_violation(
+        problem,
+        problem.constraint_residual_xy(input_params, y, clip=False),
+    )
+    if violation.shape[1] == 0:
+        return violation.new_zeros((violation.shape[0], 1))
+    return violation.max(dim=1, keepdim=True).values
 
 
 def infeasible_mask(problem, input_params, y, tol):

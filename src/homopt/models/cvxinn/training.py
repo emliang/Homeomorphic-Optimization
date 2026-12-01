@@ -9,7 +9,7 @@ import torch.optim as optim
 from homopt.models.inn import INN, initialize_inn_as_identity
 from homopt.models.local_stretch import combine_local_stretch_objective, local_log_stretch_loss
 from homopt.models.sampling import sampling_sphere
-from homopt.utils import resolve_torch_device, resolve_torch_dtype
+from homopt.utils import resolve_torch_device, resolve_torch_dtype, set_global_seed
 
 from .models import CubeGaugeCvxINN, CvxINN, SphereReparam, SphereReparamGaugeCvxINN, TanhGaugeCvxINN
 
@@ -130,8 +130,9 @@ def train_cvxinn_min_distortion(
 ):
     """Train a CvxINN on a fixed convex set using only end-to-end distortion loss."""
 
-    torch.manual_seed(int(seed))
-    np.random.seed(int(seed))
+    # Training owns the full stochastic process, so its one intentional global
+    # seed boundary is centralized and includes Python, NumPy, and torch.
+    set_global_seed(int(seed))
     runtime_device = resolve_torch_device(device, default="cpu")
     runtime_dtype = resolve_torch_dtype(dtype, default=torch.float32)
     if n_dim is None:

@@ -9,14 +9,102 @@ from .constraints import explicit_candidate_cache
 from .gradients import best_beta_gradient_u, smooth_polynomial_beta_gradient_u
 
 
+def smooth_boundary_candidate_table(
+    candidate_cache,
+    *,
+    general_beta=None,
+    batch_size,
+    device,
+    smooth_family_codes=None,
+    smooth_candidate_index=None,
+):
+    """Flatten smooth boundary candidates in the one canonical family order."""
+
+    beta_columns = []
+    family_codes = []
+    index_columns = []
+
+    def append_candidate(beta, family_code):
+        if beta is None:
+            return
+        beta = beta.view(batch_size, -1)
+        beta_columns.append(beta)
+        if smooth_family_codes is None:
+            family_codes.extend([family_code] * beta.shape[1])
+        if smooth_candidate_index is None:
+            index_columns.append(
+                torch.arange(beta.shape[1], device=device, dtype=torch.long)
+                .view(1, -1)
+                .expand(batch_size, -1)
+            )
+
+    append_candidate(candidate_cache.get("alpha_lin"), FAMILY_LINEAR)
+    append_candidate(candidate_cache.get("alpha_box_lower"), FAMILY_BOX_LOWER)
+    append_candidate(candidate_cache.get("alpha_box_upper"), FAMILY_BOX_UPPER)
+    append_candidate(candidate_cache.get("alpha_soc"), FAMILY_SOC)
+    append_candidate(candidate_cache.get("alpha_quad"), FAMILY_QUAD)
+    append_candidate(general_beta, FAMILY_GENERAL)
+    if not beta_columns:
+        raise ValueError("No supported constraints available for smooth gauge evaluation.")
+
+    candidate_beta = torch.cat(beta_columns, dim=1)
+    if smooth_family_codes is not None and smooth_candidate_index is not None:
+        candidate_family = smooth_family_codes.view(1, -1).expand(batch_size, -1)
+        candidate_index = smooth_candidate_index.view(1, -1).expand(batch_size, -1)
+    else:
+        candidate_index = torch.cat(index_columns, dim=1)
+        family_code_tensor = torch.tensor(family_codes, device=device, dtype=torch.long)
+        candidate_family = family_code_tensor.view(1, -1).expand(batch_size, -1)
+    return candidate_beta, candidate_family, candidate_index
+
+
+def select_smooth_boundary_candidates(
+    candidate_beta,
+    *,
+    eps,
+    smooth_scope,
+    smooth_tie_tol,
+    smooth_temperature,
+):
+    """Select and smooth one canonical flattened boundary-candidate table."""
+
+    if smooth_scope not in {"active", "all"}:
+        raise ValueError("smooth_scope must be one of: 'active', 'all'.")
+    valid_candidate = torch.isfinite(candidate_beta) & (candidate_beta > eps)
+    if not valid_candidate.any(dim=1).all():
+        raise ValueError("No valid positive boundary candidate found.")
+    finite_candidate_beta = torch.where(
+        valid_candidate,
+        candidate_beta,
+        torch.full_like(candidate_beta, float("-inf")),
+    )
+    hard_beta, winner = torch.max(finite_candidate_beta, dim=1, keepdim=True)
+    if smooth_scope == "active":
+        active_mask = valid_candidate & (candidate_beta >= hard_beta - float(smooth_tie_tol))
+    else:
+        active_mask = valid_candidate
+    shifted = torch.where(
+        active_mask,
+        (candidate_beta - hard_beta) / float(smooth_temperature),
+        torch.full_like(candidate_beta, float("-inf")),
+    )
+    return {
+        "beta": hard_beta + float(smooth_temperature) * torch.logsumexp(shifted, dim=1, keepdim=True),
+        "hard_beta": hard_beta,
+        "winner": winner,
+        "active_mask": active_mask,
+        "weights": torch.softmax(shifted, dim=1),
+    }
+
+
 def explicit_forward_state(
     z,
     *,
     center,
     eps,
-    tie_tol,
     smooth_tie_tol=None,
     smooth_temperature=1e-4,
+    smooth_scope="all",
     A,
     inv_slack,
     inv_lower_denom,
@@ -35,9 +123,7 @@ def explicit_forward_state(
     general_grad_u=None,
     smooth_family_codes=None,
     smooth_candidate_index=None,
-    gradient_rule="polynomial",
 ):
-    del tie_tol
     batch_size, nvar = z.shape
     device, dtype = z.device, z.dtype
     batch_index = torch.arange(batch_size, device=device)
@@ -54,6 +140,13 @@ def explicit_forward_state(
     best_family = None
     best_index = None
     smooth_enabled = smooth_tie_tol is not None
+    # General-convex candidates come from bisection, so their radial
+    # derivative—and every competing candidate in the same map—is evaluated
+    # by the implicit rule.  Purely analytic maps retain the vectorized
+    # closed-form path.
+    gradient_rule = "implicit" if general_beta is not None else "polynomial"
+    if smooth_scope not in {"active", "all"}:
+        raise ValueError("smooth_scope must be one of: 'active', 'all'.")
 
     reduce_mode = "full" if smooth_enabled else "winner"
     candidate_cache = explicit_candidate_cache(
@@ -71,7 +164,7 @@ def explicit_forward_state(
         Qsym=Qsym,
         quad_gradB_const=quad_gradB_const,
         quad_Ccoef=quad_Ccoef,
-        need_grad_aux=(gradient_rule in {"implicit", "polynomial", "hybrid"}) and not smooth_enabled,
+        need_grad_aux=not smooth_enabled,
         reduce=reduce_mode,
     )
 
@@ -80,57 +173,25 @@ def explicit_forward_state(
     index_columns = []
 
     if smooth_enabled:
-
-        def _append_full_candidate(beta, family_code):
-            beta = beta.view(batch_size, -1)
-            beta_columns.append(beta)
-            if smooth_family_codes is None:
-                family_codes.extend([family_code] * beta.shape[1])
-            if smooth_candidate_index is None:
-                index_columns.append(
-                    torch.arange(beta.shape[1], device=device, dtype=torch.long).view(1, -1).expand(batch_size, -1)
-                )
-
-        local_beta = candidate_cache.get("alpha_lin")
-        if local_beta is not None:
-            _append_full_candidate(local_beta, FAMILY_LINEAR)
-        local_beta = candidate_cache.get("alpha_box_lower")
-        if local_beta is not None:
-            _append_full_candidate(local_beta, FAMILY_BOX_LOWER)
-            _append_full_candidate(candidate_cache["alpha_box_upper"], FAMILY_BOX_UPPER)
-        local_beta = candidate_cache.get("alpha_soc")
-        if local_beta is not None:
-            _append_full_candidate(local_beta, FAMILY_SOC)
-        local_beta = candidate_cache.get("alpha_quad")
-        if local_beta is not None:
-            _append_full_candidate(local_beta, FAMILY_QUAD)
-        if general_beta is not None:
-            _append_full_candidate(general_beta, FAMILY_GENERAL)
-
-        if not beta_columns:
-            raise ValueError("No supported constraints available for explicit gauge backward.")
-
-        candidate_beta = torch.cat(beta_columns, dim=1)
-        valid_candidate = torch.isfinite(candidate_beta)
-        if not valid_candidate.any(dim=1).all():
-            raise ValueError("No valid positive boundary candidate found.")
-        finite_candidate_beta = torch.where(valid_candidate, candidate_beta, torch.full_like(candidate_beta, float("-inf")))
-        row_max, hard_pos = torch.max(finite_candidate_beta, dim=1, keepdim=True)
-        active_candidate = valid_candidate & (candidate_beta >= row_max - float(smooth_tie_tol))
-        shifted = torch.where(
-            active_candidate,
-            (candidate_beta - row_max) / float(smooth_temperature),
-            torch.full_like(candidate_beta, float("-inf")),
+        candidate_beta, candidate_family, candidate_index = smooth_boundary_candidate_table(
+            candidate_cache,
+            general_beta=general_beta,
+            batch_size=batch_size,
+            device=device,
+            smooth_family_codes=smooth_family_codes,
+            smooth_candidate_index=smooth_candidate_index,
         )
-        weights = torch.softmax(shifted, dim=1)
-        best_beta = row_max + float(smooth_temperature) * torch.logsumexp(shifted, dim=1, keepdim=True)
-        if smooth_family_codes is not None and smooth_candidate_index is not None:
-            candidate_family = smooth_family_codes.view(1, -1).expand(batch_size, -1)
-            candidate_index = smooth_candidate_index.view(1, -1).expand(batch_size, -1)
-        else:
-            candidate_index = torch.cat(index_columns, dim=1)
-            family_code_tensor = torch.tensor(family_codes, device=device, dtype=torch.long)
-            candidate_family = family_code_tensor.view(1, -1).expand(batch_size, -1)
+        selection = select_smooth_boundary_candidates(
+            candidate_beta,
+            eps=eps,
+            smooth_scope=smooth_scope,
+            smooth_tie_tol=smooth_tie_tol,
+            smooth_temperature=smooth_temperature,
+        )
+        best_beta = selection["beta"]
+        hard_pos = selection["winner"]
+        active_candidate = selection["active_mask"]
+        weights = selection["weights"]
         best_family = candidate_family.gather(1, hard_pos).view(-1)
         best_index = candidate_index.gather(1, hard_pos).view(-1)
         if gradient_rule == "polynomial":
@@ -190,7 +251,6 @@ def explicit_forward_state(
                 index_i = candidate_index[:, active_pos]
                 grad_i = best_beta_gradient_u(
                     u,
-                    gradient_rule=gradient_rule,
                     beta=beta_i,
                     best_family=family_i,
                     best_index=index_i,
@@ -276,7 +336,6 @@ def explicit_forward_state(
 
     best_grad_u = best_beta_gradient_u(
         u,
-        gradient_rule=gradient_rule,
         beta=best_beta,
         best_family=best_family,
         best_index=best_index,

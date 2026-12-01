@@ -5,9 +5,12 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from homopt.experiments.common.comparison import make_comparison_row
+from homopt.records.comparison import make_comparison_row
 from homopt.experiments.common.run_records import summarize_run_record
-from homopt.problems.evaluation import call_problem_constraint as _call_problem_constraint
+from homopt.problems.evaluation import (
+    call_problem_constraint as _call_problem_constraint,
+    evaluate_fixed_constraint_violation,
+)
 
 
 def _problem_tensor_kwargs(problem):
@@ -46,22 +49,13 @@ def constraint_violation_summary(problem, decision):
     residual = _call_problem_constraint(problem, x, include_equalities=True, clip=False)
     if not torch.is_tensor(residual):
         residual = torch.as_tensor(residual, **_problem_tensor_kwargs(problem))
-    if residual.ndim == 1:
-        residual = residual.view(1, -1)
-
-    ineq_cons = getattr(problem, "ineq_cons", None)
-    eq_cons = getattr(problem, "eq_cons", None)
-    if ineq_cons is None and eq_cons is None:
-        inequality_residual = residual
-        equality_residual = None
-    else:
-        ineq_idx = [] if ineq_cons is None else list(ineq_cons)
-        eq_idx = [] if eq_cons is None else list(eq_cons)
-        inequality_residual = residual[:, ineq_idx] if ineq_idx else residual.new_zeros((residual.shape[0], 0))
-        equality_residual = residual[:, eq_idx] if eq_idx else None
-
-    inequality_violation = _max_or_zero(torch.clamp(inequality_residual, min=0))
-    equality_violation = None if equality_residual is None else _max_or_zero(equality_residual.abs())
+    violation = evaluate_fixed_constraint_violation(problem, residual)
+    inequality_violation = _max_or_zero(violation.inequality_violation)
+    equality_violation = (
+        None
+        if violation.equality_violation is None
+        else _max_or_zero(violation.equality_violation)
+    )
     split_values = [inequality_violation]
     if equality_violation is not None:
         split_values.append(equality_violation)
@@ -239,6 +233,11 @@ def summarize_single_problem_run_record(
         reference_objective=reference_objective,
         include_total_iter_time=include_total_iter_time,
     )
+    # The trajectory always ends at the terminal iterate.  When an experiment
+    # explicitly returns a historical best point, retain that endpoint under a
+    # distinct name before final metrics are recomputed at ``x_solved``.
+    summary["trajectory_final_objective"] = summary["final_objective"]
+    summary["trajectory_final_violation"] = summary["final_violation"]
     objective_at_solution = objective_summary(problem, record.get("x_solved"))
     if objective_at_solution:
         summary["optimizer_reported_final_objective"] = summary["final_objective"]
@@ -259,7 +258,18 @@ def summarize_single_problem_run_record(
         summary["hom_map_forward_mode"] = record.get("hom_map_forward_mode")
     if record.get("hom_map_forward_mode_counts") is not None:
         summary["hom_map_forward_mode_counts"] = record.get("hom_map_forward_mode_counts")
-    for key in ("hom_map_smooth", "hom_map_smooth_tie_tol", "hom_map_smooth_temperature"):
+    for key in (
+        "hom_map_smooth",
+        "hom_map_smooth_scope",
+        "hom_map_smooth_tie_tol",
+        "hom_map_smooth_temperature",
+        "hom_map_general_bisection_epsilon",
+        "hom_map_general_bisection_max_iterations",
+        "hom_map_general_bisection_calls",
+        "hom_map_general_bisection_membership_queries",
+        "hom_map_general_bisection_iterations",
+        "hom_map_general_bisection_time",
+    ):
         if record.get(key) is not None:
             summary[key] = record.get(key)
     if record.get("final_first_order_lagrangian_gap") is not None:
@@ -267,7 +277,6 @@ def summarize_single_problem_run_record(
     if record.get("first_order_lagrangian_gap_traj") is not None:
         values = np.asarray(record.get("first_order_lagrangian_gap_traj"), dtype=float).reshape(-1)
         if values.size:
-            summary["first_order_lagrangian_gap_traj"] = values.tolist()
             summary["final_first_order_lagrangian_gap"] = float(values[-1])
     if record.get("lagrangian_gradient") is not None:
         summary["lagrangian_gradient"] = record.get("lagrangian_gradient")
@@ -290,6 +299,8 @@ def make_single_instance_solver_row(*, method, objective, violation, runtime_tot
 
 
 PARAMETRIC_LEARNING_RESULT_FIELDS = (
+    "route",
+    "method",
     "baseline",
     "predictor",
     "refiner",
@@ -303,9 +314,11 @@ PARAMETRIC_LEARNING_RESULT_FIELDS = (
     "solution_mae",
     "runtime_mean",
     "runtime_total",
+    "predictor_inference_time_sec",
+    "refiner_time_sec",
+    "metric_evaluation_time_sec",
     "predictor_train_time_sec",
     "postprocess_train_time_sec",
-    "refine_time_sec",
     "raw_objective_mean",
     "raw_objective_gap_mean",
     "raw_feasibility_rate",
@@ -338,11 +351,15 @@ def make_parametric_learning_result_row(
     raw_solution_mae=None,
     predictor_train_time_sec=0.0,
     postprocess_train_time_sec=0.0,
-    refine_time_sec=None,
+    predictor_inference_time_sec=0.0,
+    refiner_time_sec=0.0,
+    metric_evaluation_time_sec=0.0,
 ):
     n_samples = max(int(n_samples), 1)
     runtime_total = float(runtime_total)
     return {
+        "route": "predictor_postprocess",
+        "method": str(baseline),
         "baseline": str(baseline),
         "predictor": str(predictor),
         "refiner": str(refiner),
@@ -356,9 +373,11 @@ def make_parametric_learning_result_row(
         "solution_mae": None if solution_mae is None else float(solution_mae),
         "runtime_mean": runtime_total / n_samples,
         "runtime_total": runtime_total,
+        "predictor_inference_time_sec": float(predictor_inference_time_sec),
+        "refiner_time_sec": float(refiner_time_sec),
+        "metric_evaluation_time_sec": float(metric_evaluation_time_sec),
         "predictor_train_time_sec": float(predictor_train_time_sec),
         "postprocess_train_time_sec": float(postprocess_train_time_sec),
-        "refine_time_sec": runtime_total if refine_time_sec is None else float(refine_time_sec),
         "raw_objective_mean": float(raw_objective_mean),
         "raw_objective_gap_mean": None if raw_objective_gap_mean is None else float(raw_objective_gap_mean),
         "raw_feasibility_rate": float(raw_feasibility_rate),
@@ -372,13 +391,17 @@ def build_parametric_learning_baseline_output(
     *,
     baseline,
     summary,
-    runtime_sec,
+    runtime,
     n_samples,
     raw_predictions,
     refined_predictions,
     predictor_train_time=0.0,
     postprocess_train_time=0.0,
 ):
+    predictor_inference_time = float(runtime["predictor_inference_time_sec"])
+    refiner_time = float(runtime["refiner_time_sec"])
+    metric_evaluation_time = float(runtime["metric_evaluation_time_sec"])
+    runtime_sec = float(runtime["method_total_time_sec"])
     row = make_parametric_learning_result_row(
         baseline=baseline,
         predictor=summary["predictor"],
@@ -401,7 +424,9 @@ def build_parametric_learning_baseline_output(
         raw_solution_mae=summary.get("raw_solution_mae"),
         predictor_train_time_sec=predictor_train_time,
         postprocess_train_time_sec=postprocess_train_time,
-        refine_time_sec=runtime_sec,
+        predictor_inference_time_sec=predictor_inference_time,
+        refiner_time_sec=refiner_time,
+        metric_evaluation_time_sec=metric_evaluation_time,
     )
     result = {
         **summary,
@@ -420,29 +445,15 @@ def build_parametric_learning_baseline_output(
         "solution_mae": row["solution_mae"],
         "predictor_train_time_sec": row["predictor_train_time_sec"],
         "postprocess_train_time_sec": row["postprocess_train_time_sec"],
-        "refine_time_sec": row["refine_time_sec"],
+        "predictor_inference_time_sec": row["predictor_inference_time_sec"],
+        "refiner_time_sec": row["refiner_time_sec"],
+        "metric_evaluation_time_sec": row["metric_evaluation_time_sec"],
     }
     prediction_entry = {
         "raw_predictions": raw_predictions,
         "refined_predictions": refined_predictions,
     }
     return row, result, prediction_entry
-
-
-def select_primary_learning_result(results, enabled_baselines):
-    priority = (
-        "predict_initialized_solver",
-        "predict_exact_projection",
-        "predict_diff_projection",
-        "predict_ray_bisection",
-        "predict_only",
-    )
-    enabled = list(enabled_baselines)
-    for name in priority:
-        if name in results and name in enabled:
-            return name, results[name]
-    primary_name = enabled[0]
-    return primary_name, results[primary_name]
 
 
 def build_parametric_learning_metrics(
@@ -453,40 +464,21 @@ def build_parametric_learning_metrics(
     n_samples,
     prediction_value=None,
     metadata=None,
+    rows=None,
 ):
-    primary_name, primary = select_primary_learning_result(results, enabled_baselines)
+    comparison_rows = list(rows or [])
+    all_methods_feasible = all(
+        float(result["feasibility_rate"]) >= 1.0 - 1e-12
+        for result in results.values()
+    )
     payload = {
-        "predictor": primary["predictor"],
-        "refiner": primary["refiner"],
         "seed": int(seed),
         "n_samples": int(n_samples),
-        "primary_baseline": primary_name,
         "enabled_baselines": list(enabled_baselines),
         "results": results,
-        "objective_mean": primary["objective_mean"],
-        "feasibility_rate": primary["feasibility_rate"],
-        "violation_mean": primary["violation_mean"],
-        "runtime_mean": primary["runtime_mean"],
-        "runtime_total": primary["runtime_total"],
-        "raw_objective_mean": primary["raw_objective_mean"],
-        "refined_objective_mean": primary["objective_mean"],
-        "raw_feasibility_rate": primary["raw_feasibility_rate"],
-        "refined_feasibility_rate": primary["feasibility_rate"],
-        "raw_violation_mean": primary["raw_violation_mean"],
-        "refined_violation_mean": primary["violation_mean"],
-        "runtime_sec": primary["runtime_sec"],
-        "runtime_per_instance_sec": primary["runtime_per_instance_sec"],
-        "objective_gap_mean": primary.get("objective_gap_mean"),
-        "objective_improvement_mean": primary.get("objective_improvement_mean"),
-        "violation_reduction_mean": primary.get("violation_reduction_mean"),
-        "solution_mse": primary.get("solution_mse"),
-        "solution_mae": primary.get("solution_mae"),
-        "raw_objective_gap_mean": primary.get("raw_objective_gap_mean"),
-        "raw_solution_mse": primary.get("raw_solution_mse"),
-        "raw_solution_mae": primary.get("raw_solution_mae"),
-        "predictor_train_time_sec": primary.get("predictor_train_time_sec", 0.0),
-        "postprocess_train_time_sec": primary.get("postprocess_train_time_sec", 0.0),
-        "refine_time_sec": primary.get("refine_time_sec", primary["runtime_sec"]),
+        "comparison_rows": comparison_rows,
+        "comparison_summary": {"comparison_scope": "multi_instance_method_comparison"},
+        "all_methods_feasible": bool(all_methods_feasible),
     }
     if prediction_value is not None:
         payload["prediction_value"] = float(prediction_value)
@@ -500,5 +492,4 @@ __all__ = [
     "build_parametric_learning_baseline_output",
     "build_parametric_learning_metrics",
     "make_parametric_learning_result_row",
-    "select_primary_learning_result",
 ]

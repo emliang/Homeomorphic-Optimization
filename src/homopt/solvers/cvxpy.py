@@ -180,7 +180,14 @@ def _solve_cvxpy_problem(
                 },
             )
         try:
-            problem.solve(**kwargs)
+            # MOSEK on this macOS/BLAS stack can leave floating-point status
+            # flags set even when it returns a finite optimal point.  CVXPY
+            # then evaluates its objective while unpacking that point and
+            # NumPy emits spurious ``matmul`` overflow/divide warnings.  Limit
+            # suppression to that bookkeeping call; callers still validate
+            # the returned primal decision before using it.
+            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                problem.solve(**kwargs)
             return {
                 "solver_requested": requested_solver or "auto",
                 "solver_used": _solver_name_text(solver_name),

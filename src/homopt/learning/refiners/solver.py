@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from homopt.problems import bind_problem_instance
+from homopt.problems import bind_problem_instance, make_problem_instance
 from homopt.solvers import QCQPSolver, solve_exact_result
 
 from ..base import BaseRefiner
@@ -29,7 +29,13 @@ class ExactSolverProjectionRefiner(BaseRefiner):
         if not bool(torch.any(infeasible)):
             return out
         for idx in torch.nonzero(infeasible, as_tuple=False).view(-1).tolist():
-            bound_problem = bind_problem_instance(self.problem_family, input_params[idx])
+            instance = make_problem_instance(
+                self.problem_family,
+                input_data=input_params[idx],
+                instance_id=idx,
+                metadata={"source": "refiner_input"},
+            )
+            bound_problem = bind_problem_instance(self.problem_family, instance)
             solver = self.solver_factory(bound_problem.prob_para)
             result = self.solve_exact(
                 solver,

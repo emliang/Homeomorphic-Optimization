@@ -23,7 +23,6 @@ def explicit_vjp_from_state(*, z, u, r, beta, scaling, best_grad_u, grad_x, eps)
 def best_beta_gradient_u(
     u,
     *,
-    gradient_rule,
     beta,
     best_family,
     best_index,
@@ -47,7 +46,10 @@ def best_beta_gradient_u(
     quad_Ccoef,
     general_grad_u=None,
 ):
-    if gradient_rule == "implicit":
+    # A general-convex candidate is found by bisection.  Its presence selects
+    # the implicit derivative for the whole candidate table; otherwise all
+    # candidates have analytic radial formulas.
+    if general_grad_u is not None:
         return implicit_best_beta_gradient_u(
             u,
             beta=beta,
@@ -66,50 +68,28 @@ def best_beta_gradient_u(
             quad_gradB_const=quad_gradB_const,
             general_grad_u=general_grad_u,
         )
-    if gradient_rule == "hybrid":
-        return hybrid_best_beta_gradient_u(
-            u,
-            beta=beta,
-            best_family=best_family,
-            best_index=best_index,
-            candidate_cache=candidate_cache,
-            batch_index=batch_index,
-            nvar=nvar,
-            eps=eps,
-            A=A,
-            inv_slack=inv_slack,
-            inv_lower_denom=inv_lower_denom,
-            inv_upper_denom=inv_upper_denom,
-            G=G,
-            C=C,
-            Gx0=Gx0,
-            quad_gradB_const=quad_gradB_const,
-            general_grad_u=general_grad_u,
-        )
-    if gradient_rule == "polynomial":
-        return polynomial_best_beta_gradient_u(
-            u,
-            beta=beta,
-            best_family=best_family,
-            best_index=best_index,
-            candidate_cache=candidate_cache,
-            batch_index=batch_index,
-            nvar=nvar,
-            eps=eps,
-            A=A,
-            inv_slack=inv_slack,
-            inv_lower_denom=inv_lower_denom,
-            inv_upper_denom=inv_upper_denom,
-            G=G,
-            C=C,
-            soc_gradB_const=soc_gradB_const,
-            soc_Ccoef=soc_Ccoef,
-            Qsym=Qsym,
-            quad_gradB_const=quad_gradB_const,
-            quad_Ccoef=quad_Ccoef,
-            general_grad_u=general_grad_u,
-        )
-    raise ValueError(f"Unsupported explicit gauge gradient_rule: {gradient_rule}")
+    return polynomial_best_beta_gradient_u(
+        u,
+        beta=beta,
+        best_family=best_family,
+        best_index=best_index,
+        candidate_cache=candidate_cache,
+        batch_index=batch_index,
+        nvar=nvar,
+        eps=eps,
+        A=A,
+        inv_slack=inv_slack,
+        inv_lower_denom=inv_lower_denom,
+        inv_upper_denom=inv_upper_denom,
+        G=G,
+        C=C,
+        soc_gradB_const=soc_gradB_const,
+        soc_Ccoef=soc_Ccoef,
+        Qsym=Qsym,
+        quad_gradB_const=quad_gradB_const,
+        quad_Ccoef=quad_Ccoef,
+        general_grad_u=general_grad_u,
+    )
 
 
 def implicit_best_beta_gradient_u(
@@ -429,78 +409,3 @@ def smooth_polynomial_beta_gradient_u(
 
     weighted = flat_weight * torch.where(flat_active.view(-1, 1), grad, torch.zeros_like(grad))
     return weighted.view(batch_size, candidate_count, nvar).sum(dim=1)
-
-
-def hybrid_best_beta_gradient_u(
-    u,
-    *,
-    beta,
-    best_family,
-    best_index,
-    candidate_cache,
-    batch_index,
-    nvar,
-    eps,
-    A,
-    inv_slack,
-    inv_lower_denom,
-    inv_upper_denom,
-    G,
-    C,
-    Gx0,
-    quad_gradB_const,
-    general_grad_u=None,
-):
-    batch_size = best_family.shape[0]
-    device = best_family.device
-    dtype = u.dtype
-    best_grad_u = torch.zeros(batch_size, nvar, device=device, dtype=dtype)
-    rho = torch.ones_like(beta) / beta.clamp_min(eps)
-
-    if A is not None:
-        linear_mask = best_family == FAMILY_LINEAR
-        linear_idx = best_index[linear_mask]
-        best_grad_u[linear_mask] = A[linear_idx] * inv_slack.view(-1)[linear_idx].unsqueeze(-1)
-
-    if inv_lower_denom is not None:
-        lower_mask = best_family == FAMILY_BOX_LOWER
-        lower_batch = batch_index[lower_mask]
-        lower_idx = best_index[lower_mask]
-        best_grad_u[lower_batch, lower_idx] = inv_lower_denom.view(-1)[lower_idx]
-
-        upper_mask = best_family == FAMILY_BOX_UPPER
-        upper_batch = batch_index[upper_mask]
-        upper_idx = best_index[upper_mask]
-        best_grad_u[upper_batch, upper_idx] = inv_upper_denom.view(-1)[upper_idx]
-
-    if G is not None:
-        soc_mask = best_family == FAMILY_SOC
-        soc_batch = batch_index[soc_mask]
-        soc_idx = best_index[soc_mask]
-        rho_soc = rho[soc_mask]
-        Gu_local = candidate_cache.get("soc_Gu")
-        Gu_sel = Gu_local[soc_mask] if Gu_local is not None else candidate_cache["Gu"][soc_batch, soc_idx]
-        gx_boundary = Gx0.squeeze(0)[soc_idx] + rho_soc * Gu_sel
-        gx_norm = torch.norm(gx_boundary, dim=-1, keepdim=True).clamp_min(eps)
-        grad_x = torch.einsum("bk,bkn->bn", gx_boundary / gx_norm, G[soc_idx]) - C[soc_idx]
-        radial_dot = (grad_x * u[soc_mask]).sum(dim=1, keepdim=True)
-        best_grad_u[soc_mask] = beta[soc_mask] * grad_x / _safe_denominator(radial_dot, eps=eps)
-
-    if quad_gradB_const is not None:
-        quad_mask = best_family == FAMILY_QUAD
-        quad_batch = batch_index[quad_mask]
-        quad_idx = best_index[quad_mask]
-        rho_quad = rho[quad_mask]
-        Qu_local = candidate_cache.get("quad_Qu")
-        Qu_sel = Qu_local[quad_mask] if Qu_local is not None else candidate_cache["Qu"][quad_batch, quad_idx]
-        grad_x = quad_gradB_const[quad_idx] + rho_quad * Qu_sel
-        radial_dot = (grad_x * u[quad_mask]).sum(dim=1, keepdim=True)
-        best_grad_u[quad_mask] = beta[quad_mask] * grad_x / _safe_denominator(radial_dot, eps=eps)
-
-    if general_grad_u is not None:
-        general_mask = best_family == FAMILY_GENERAL
-        general_batch = batch_index[general_mask]
-        general_idx = best_index[general_mask]
-        best_grad_u[general_mask] = general_grad_u[general_batch, general_idx]
-
-    return best_grad_u

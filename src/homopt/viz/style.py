@@ -20,7 +20,6 @@ ALGORITHM_COLORS = {
     "Hom-PGD": "#D62728",
     "Hom-ALM": "#E83947",
     "Prox-Hom-ALM": "#B2182B",
-    "StiefelRetraction": "#0072B2",
     "StiefelRetractionPenalty": "#0072B2",
     "StiefelRetractionALM": "#7E57C2",
     "StiefelIPOPT": "#222222",
@@ -53,7 +52,6 @@ ALGORITHM_LINE_STYLES = {
     "Hom-PGD": "-",
     "Hom-ALM": "--",
     "Prox-Hom-ALM": "-",
-    "StiefelRetraction": "--",
     "StiefelRetractionPenalty": "--",
     "StiefelRetractionALM": (0, (1.2, 1.4)),
     "StiefelIPOPT": ":",
@@ -65,7 +63,7 @@ ALGORITHM_LINE_STYLES = {
 }
 
 INN_PGD_METHOD_LABELS = {
-    "INN-PGD": r"Hom-PGD$^+$",
+    "INN-PGD": "INN-PGD",
     "Penalty": "EPM",
     "ALM": "ALM",
     "Prox-Penalty": "PPP",

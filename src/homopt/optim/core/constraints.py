@@ -4,7 +4,45 @@ from __future__ import annotations
 
 import torch
 
-from .config import _supports_keyword
+from homopt.constraints import evaluate_fixed_constraint_violation
+from homopt.utils import supports_keyword
+
+
+def resolve_lagrangian_constraint_channel(problem, params):
+    """Resolve the problem-owned residual channel used by an ALM-family run.
+
+    A fixed problem may choose its optimization surrogate from the explicit
+    optimizer parameters by implementing ``resolve_lagrangian_constraint``.
+    The resolver returns a mapping with a callable ``residual_fn``, a stable
+    ``name`` for artifacts, and optional flat ``metadata``.  Problems that do
+    not implement the hook retain the canonical legacy behavior.
+    """
+
+    resolver = getattr(problem, "resolve_lagrangian_constraint", None)
+    if callable(resolver):
+        channel = resolver(dict(params))
+        if not isinstance(channel, dict):
+            raise TypeError(
+                "problem.resolve_lagrangian_constraint(params) must return a mapping with "
+                "residual_fn, name, and optional metadata."
+            )
+        residual_fn = channel.get("residual_fn")
+        name = channel.get("name")
+        metadata = channel.get("metadata", {})
+    else:
+        residual_fn = getattr(problem, "lagrangian_constraint_x", problem.constraint_x)
+        name = getattr(problem, "lagrangian_constraint_surrogate", "canonical_constraint_v1")
+        metadata = {}
+
+    if not callable(residual_fn):
+        raise TypeError("The resolved ALM constraint channel must provide a callable residual_fn.")
+    if not isinstance(metadata, dict):
+        raise TypeError("The resolved ALM constraint channel metadata must be a dictionary.")
+    return {
+        "residual_fn": residual_fn,
+        "name": str(name),
+        "metadata": dict(metadata),
+    }
 
 
 def _constraint_layout(problem):
@@ -21,103 +59,70 @@ def _constraint_layout(problem):
     return dual_dim, ineq_cons, eq_cons
 
 
-def _constraint_residual(problem, x, *, equality_only=False):
+def _constraint_residual(problem, x, *, equality_only=False, residual_fn=None):
+    """Evaluate one optimizer-selected fixed-problem residual channel.
+
+    ``residual_fn`` is normally omitted, which preserves the canonical
+    ``problem.constraint_x`` evaluation channel.  ALM-family optimizers may
+    explicitly supply a problem-owned surrogate such as
+    ``problem.lagrangian_constraint_x``; this keeps their primal gradient,
+    dual update, penalty control, and stopping logic on the same constraint.
+    """
+
     if equality_only:
         eq_constraint = getattr(problem, "eq_constraint_x", None)
         if eq_constraint is not None:
             return eq_constraint(x)
-    constraint_x = problem.constraint_x
-    if _supports_keyword(constraint_x, "eq_cons"):
+    constraint_x = problem.constraint_x if residual_fn is None else residual_fn
+    if supports_keyword(constraint_x, "eq_cons"):
         return constraint_x(x, clip=False, eq_cons=True)
     return constraint_x(x, clip=False)
 
 
-def _constraint_violation(problem, x, *, equality_only=False):
-    residual = _constraint_residual(problem, x, equality_only=equality_only)
+def _constraint_violation(problem, x, *, equality_only=False, residual_fn=None):
+    residual = _constraint_residual(
+        problem,
+        x,
+        equality_only=equality_only,
+        residual_fn=residual_fn,
+    )
     if residual.numel() == 0:
         return torch.zeros(1, 1, device=x.device, dtype=x.dtype)
     if equality_only:
         return residual.abs().max().view(1, -1)
-
-    _, ineq_cons, eq_cons = _constraint_layout(problem)
-    violation_terms = []
-    if ineq_cons is not None:
-        ineq_idx = list(ineq_cons)
-        if ineq_idx:
-            violation_terms.append(torch.clamp(residual[:, ineq_idx], min=0))
-    elif eq_cons is None:
-        violation_terms.append(torch.clamp(residual, min=0))
-
-    if eq_cons is not None:
-        eq_idx = list(eq_cons)
-        if eq_idx:
-            violation_terms.append(residual[:, eq_idx].abs())
-
-    if not violation_terms:
-        return torch.zeros(1, 1, device=x.device, dtype=x.dtype)
-    return torch.cat(violation_terms, dim=1).max().view(1, -1)
+    split = evaluate_fixed_constraint_violation(problem, residual)
+    return split.full_violation.max().view(1, -1)
 
 
-def _constraint_violation_split(problem, x):
-    residual = _constraint_residual(problem, x, equality_only=False)
-    batch_size = int(x.shape[0]) if x.ndim > 1 else 1
-    if residual.ndim == 0:
-        residual = residual.view(1, 1)
-    elif residual.ndim == 1:
-        residual = residual.view(1, -1)
-    zero = torch.zeros(batch_size, 1, device=x.device, dtype=x.dtype)
-    if residual.numel() == 0:
-        return {
-            "eq_violation": zero,
-            "ineq_violation": zero,
-            "full_violation": zero,
-        }
-
-    _, ineq_cons, eq_cons = _constraint_layout(problem)
-    if ineq_cons is not None:
-        ineq_idx = list(ineq_cons)
-        if ineq_idx:
-            if max(ineq_idx) >= residual.shape[1]:
-                raise IndexError(
-                    f"Inequality constraint indices {ineq_idx} exceed residual width {residual.shape[1]} "
-                    f"for {type(problem).__name__}."
-                )
-            ineq_res = residual[:, ineq_idx]
-            ineq_violation = torch.clamp(ineq_res, min=0).max(dim=1, keepdim=True).values
-        else:
-            ineq_violation = zero
-    elif eq_cons is None:
-        ineq_violation = torch.clamp(residual, min=0).max(dim=1, keepdim=True).values
-    else:
-        ineq_violation = zero
-
-    if eq_cons is not None:
-        eq_idx = list(eq_cons)
-        if eq_idx:
-            if max(eq_idx) < residual.shape[1]:
-                eq_res = residual[:, eq_idx]
-            else:
-                eq_constraint = getattr(problem, "eq_constraint_x", None)
-                if eq_constraint is None:
-                    raise IndexError(
-                        f"Equality constraint indices {eq_idx} exceed residual width {residual.shape[1]} "
-                        f"for {type(problem).__name__}, and no eq_constraint_x is available."
-                    )
-                eq_res = eq_constraint(x)
-                if eq_res.ndim == 0:
-                    eq_res = eq_res.view(1, 1)
-                elif eq_res.ndim == 1:
-                    eq_res = eq_res.view(1, -1)
-            eq_violation = eq_res.abs().max(dim=1, keepdim=True).values
-        else:
-            eq_violation = zero
-    else:
-        eq_violation = zero
-
+def _constraint_violation_split(problem, x, *, residual_fn=None):
+    residual = _constraint_residual(
+        problem,
+        x,
+        equality_only=False,
+        residual_fn=residual_fn,
+    )
+    split = evaluate_fixed_constraint_violation(problem, residual)
     return {
-        "eq_violation": eq_violation,
-        "ineq_violation": ineq_violation,
-        "full_violation": torch.maximum(eq_violation, ineq_violation),
+        "eq_violation": split.equality_max_violation,
+        "ineq_violation": split.inequality_max_violation,
+        "full_violation": split.full_violation,
+    }
+
+
+def _evaluate_fixed_problem_state(problem, x, *, residual_fn=None):
+    """Build one objective/violation payload for a fixed point.
+
+    The optional residual channel lets ALM record its optimization surrogate
+    without redefining the canonical problem constraint used for final
+    evaluation and reporting.
+    """
+
+    split = _constraint_violation_split(problem, x, residual_fn=residual_fn)
+    return {
+        "objective": problem.objective_x(x),
+        "violation": split["full_violation"],
+        "decision": x,
+        **split,
     }
 
 

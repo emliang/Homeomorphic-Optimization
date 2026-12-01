@@ -1,5 +1,32 @@
 """Shared Hom-PGD script configs."""
 
+from homopt.experiments.common.naming import label_number
+
+
+CONVEX_MAPPING_CONFIG = {
+    "hom_p_norm": 2,
+    "smooth": False,
+    "hom_map_smooth_scope": "all",
+    "hom_map_smooth_tie_tol": 1e-7,
+    "hom_map_smooth_temperature": 1e-4,
+    "general_bisection_epsilon": 1e-6,
+    "general_bisection_max_iterations": 60,
+}
+
+
+MAXCUT_MAPPING_CONFIG = {
+    "hom_p_norm": 2,
+    "smooth": False,
+    "hom_map_smooth_scope": "all",
+    "hom_map_smooth_tie_tol": 1e-7,
+    "hom_map_smooth_temperature": 1e-4,
+}
+
+
+POLY_STAR_MAPPING_CONFIG = {
+    "hom_p_norm": 2,
+}
+
 
 CONVEX_INEQ_COMPARE_CONFIG = {
     "device": "auto",
@@ -29,7 +56,8 @@ CONVEX_INEQ_COMPARE_CONFIG = {
     "visualize_only": False,
     "visualization_prefix": None,
     "plot_algorithm_order": None,
-    "reference_label": "MOSEK",
+    "reference_solver": "MOSEK",
+    "reference_label": None,
     "show_convergence_legend": True,
     "verbose": True,
     "verbose_interval": 1000,
@@ -52,8 +80,11 @@ CONVEX_INEQ_COMPARE_CONFIG = {
         "lr_decay": 0.999,
         "min_lr": 1e-6,
         "stepsize_rule": "adaptive",
-        "smooth": True,
         "momentum": 0.0,
+    },
+    "mapping_config": {
+        "RD": CONVEX_MAPPING_CONFIG,
+        "Hom-PGD": CONVEX_MAPPING_CONFIG,
     },
     "algorithm_config": {
         "PGD": {
@@ -76,7 +107,6 @@ CONVEX_INEQ_COMPARE_CONFIG = {
         },
         "Hom-PGD": {
             "learning_rate": 1e-3,
-            "hom_p_norm": 2,
             "momentum": 0.99,
         },
     },
@@ -106,17 +136,15 @@ MAXCUT_SDP_COMPARE_CONFIG = {
         "initial_point_mode": "gauge_center",
         "acceleration_method": "none",
         "acceleration_space": "z",
-        "smooth": True,
         "momentum": 0.0,
         "lr_decay": 0.999,
         "min_lr": 1e-6,
     },
+    "mapping_config": {
+        "RD": MAXCUT_MAPPING_CONFIG,
+        "Hom-PGD": MAXCUT_MAPPING_CONFIG,
+    },
 }
-
-
-def _label_number(value):
-    text = f"{value:g}" if isinstance(value, float) else str(value)
-    return text.replace(".", "p").replace("-", "m")
 
 
 def poly_star_base_params(
@@ -179,9 +207,11 @@ def poly_star_base_params(
             "stepsize_rule": "adaptive",
             "lr_decay": 0.999,
             "min_lr": 1e-6,
-            "smooth": True,
-            "hom_p_norm": 2,
             "momentum": float(momentum),
+        },
+        "mapping_config": {
+            "RD": POLY_STAR_MAPPING_CONFIG,
+            "Hom-PGD": POLY_STAR_MAPPING_CONFIG,
         },
         "algorithm_config": {
             "PGD": {
@@ -198,7 +228,7 @@ def poly_star_result_label(params):
     problem_type = str(params.get("problem_type", "star"))
     pieces = [
         problem_type,
-        f"a{_label_number(float(params.get('alpha', 0.0)))}",
+        f"a{label_number(float(params.get('alpha', 0.0)))}",
         f"k{int(params.get('num_star', 0) or 0)}",
     ]
     poly_config = params.get("poly_config") or {}
@@ -212,7 +242,7 @@ def poly_star_result_label(params):
 def maxcut_result_label(params):
     return (
         f"maxcut_n{int(params['n'])}"
-        f"_alpha{_label_number(float(params['alpha']))}"
+        f"_alpha{label_number(float(params['alpha']))}"
         f"_seed{int(params['seed'])}"
     )
 
@@ -223,7 +253,9 @@ def adversarial_result_label(params):
     if norm_eps_sweep:
         sweep_label = f"sweep{len(norm_eps_sweep)}"
     else:
-        sweep_label = f"norm{_label_number(attack.get('norm', 'unknown'))}_eps{_label_number(float(attack.get('eps', 0.0)))}"
+        norm_label = label_number(attack.get("norm", "unknown"))
+        epsilon_label = label_number(float(attack.get("eps", 0.0)))
+        sweep_label = f"norm{norm_label}_eps{epsilon_label}"
     weight_label = attack.get("weight_mode", "plain") if attack.get("weighted_norm") else "plain"
     return "_".join(
         [

@@ -8,7 +8,13 @@ SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
-from _common import convex_problem_scale_label, make_benchmark_entrypoint, merge_params, script_family
+from _common import (
+    convex_problem_scale_label,
+    make_benchmark_entrypoint,
+    merge_params,
+    run_script_cli,
+    script_family,
+)
 from hom_pgd._configs import CONVEX_INEQ_COMPARE_CONFIG
 from homopt.experiments.common.labels import CONVEX_METHOD_LABELS
 from homopt.experiments.hom_pgd import convex_algorithm_comparison
@@ -66,4 +72,4 @@ run, main, OUTPUT_DIR = make_benchmark_entrypoint(
 
 
 if __name__ == "__main__":
-    main()
+    run_script_cli(main)

@@ -7,7 +7,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from homopt.problems.base import ParametricProblemBase, ProblemInstanceBatch, TensorRuntimeMixin
+from homopt.problems.base import ParametricProblemBase, TensorRuntimeMixin
+from homopt.problems.instances import make_problem_instance_batch
+from homopt.utils.identity import stable_fingerprint
 
 from .data import (
     ACOPFDataset,
@@ -67,7 +69,8 @@ class ParametricACOPFProblem(TensorRuntimeMixin, ParametricProblemBase):
         enforce_slack_angle: bool = True,
         prediction_space: str = "full",
         completion_config: dict | None = None,
-        reference_test_size: int = 1024,
+        split_seed: int | None = None,
+        evaluation_holdout_size: int | None = None,
         device=None,
         dtype=None,
     ):
@@ -92,6 +95,10 @@ class ParametricACOPFProblem(TensorRuntimeMixin, ParametricProblemBase):
             raise TypeError(f"Unsupported AC-OPF dataset type: {type(dataset).__name__}.")
 
         self.seed = int(seed)
+        self.case = None if case is None else int(case)
+        self.dataset_samples = int(dataset_samples)
+        self.load_std = float(load_std)
+        self.pglib_case_name = None if pglib_case_name is None else str(pglib_case_name)
         self.device = torch.device("cpu" if device is None else device)
         self.dtype = _resolve_dtype(dtype)
         self.dataset_path = str(dataset_path or dataset.source_path or "")
@@ -100,8 +107,17 @@ class ParametricACOPFProblem(TensorRuntimeMixin, ParametricProblemBase):
         self.prediction_space = str(prediction_space).strip().lower()
         if self.prediction_space not in {"full", "pf_partial"}:
             raise ValueError(f"Unsupported AC-OPF prediction_space: {prediction_space}")
-        self.completion_config = dict(completion_config or {})
-        self.reference_test_size = int(reference_test_size)
+        if self.prediction_space == "full" and completion_config:
+            raise ValueError(
+                "completion_config is active only when prediction_space='pf_partial'."
+            )
+        self.completion_config = (
+            dict(completion_config or {}) if self.prediction_space == "pf_partial" else None
+        )
+        self.split_seed = None if split_seed is None else int(split_seed)
+        self.evaluation_holdout_size = (
+            None if evaluation_holdout_size is None else int(evaluation_holdout_size)
+        )
         self.ppc = dataset.ppc
         self.baseMVA = float(self.ppc["baseMVA"])
 
@@ -122,21 +138,19 @@ class ParametricACOPFProblem(TensorRuntimeMixin, ParametricProblemBase):
             mask = ~torch.isnan(self.reference_y).any(dim=1)
             self.input_samples = self.input_samples[mask]
             self.reference_y = self.reference_y[mask]
+        self.case_content_fingerprint = stable_fingerprint(self.ppc)
+        self.dataset_content_fingerprint = stable_fingerprint(
+            {
+                "inputs": self.input_samples,
+                "reference_y": self.reference_y,
+            }
+        )
         self.fixed_x0 = self.output_init.squeeze(0)
         self.n_constraints = self.neq + self.nineq
         self.power_flow_completion = None
         if self.prediction_space == "pf_partial":
             self.power_flow_completion = DifferentiablePowerFlowSolver(self, self.completion_config)
             self.partial_dim = self.power_flow_completion.partial_dim
-
-    def to_dtype(self, dtype):
-        dtype = _resolve_dtype(dtype)
-        for attr_name in dir(self):
-            attr = getattr(self, attr_name)
-            if isinstance(attr, torch.Tensor) and attr.is_floating_point():
-                setattr(self, attr_name, attr.to(dtype=dtype))
-        self.dtype = dtype
-        return self
 
     def _load_case_tensors(self, ppc):
         bus = np.asarray(ppc["bus"], dtype=float)
@@ -266,6 +280,112 @@ class ParametricACOPFProblem(TensorRuntimeMixin, ParametricProblemBase):
         indices = self._sample_indices(n_samples, seed)
         return self.input_samples[indices]
 
+    def _batch_from_indices(self, indices, *, seed, split):
+        indices = indices.to(device=self.input_samples.device, dtype=torch.long)
+        metadata = {
+            **self.instance_batch_metadata(n_instances=int(indices.numel()), seed=int(seed)),
+            "seed": int(seed),
+            "requested_n_instances": int(indices.numel()),
+            "split": str(split),
+            "dataset_indices": [int(value) for value in indices.detach().cpu().tolist()],
+        }
+        return make_problem_instance_batch(
+            self,
+            inputs=self.input_samples[indices],
+            n_instances=int(indices.numel()),
+            metadata=metadata,
+        )
+
+    def sample_instance_batch(self, n_instances=1, seed=2025, **kwargs):
+        """Sample a provenance-bearing batch and retain its dataset indices."""
+
+        kwargs.pop("sample_obj", None)
+        kwargs.pop("device", None)
+        kwargs.pop("dtype", None)
+        if kwargs:
+            raise TypeError(f"Unsupported AC-OPF sampling options: {sorted(kwargs)}")
+        indices = self._sample_indices(int(n_instances), int(seed))
+        return self._batch_from_indices(indices, seed=seed, split="unspecified")
+
+    def sample_disjoint_instance_batches(
+        self,
+        *,
+        n_training,
+        n_evaluation,
+        training_seed,
+        evaluation_seed,
+    ):
+        """Sample independently inside one fixed finite-data train/holdout split."""
+
+        n_training = int(n_training)
+        n_evaluation = int(n_evaluation)
+        count = int(self.input_samples.shape[0])
+        if n_training <= 0 or n_evaluation <= 0:
+            raise ValueError("AC-OPF training and evaluation split sizes must be positive.")
+        if self.split_seed is None or self.evaluation_holdout_size is None:
+            raise ValueError(
+                "AC-OPF neural experiments require explicit problem_config.split_seed and "
+                "problem_config.evaluation_holdout_size so training_seed cannot change the "
+                "evaluation set and evaluation_seed cannot change the training corpus."
+            )
+        holdout_size = int(self.evaluation_holdout_size)
+        if holdout_size <= 0 or holdout_size >= count:
+            raise ValueError(
+                "AC-OPF evaluation_holdout_size must satisfy "
+                f"0 < holdout_size < dataset_size ({count}), got {holdout_size}."
+            )
+        training_pool_size = count - holdout_size
+        if n_training > training_pool_size or n_evaluation > holdout_size:
+            raise ValueError(
+                "AC-OPF requires a disjoint finite-data split, but "
+                f"requested n_training={n_training} from a {training_pool_size}-instance "
+                f"training pool and n_evaluation={n_evaluation} from a "
+                f"{holdout_size}-instance holdout. Adjust evaluation_holdout_size, "
+                "sample counts, or dataset_samples."
+            )
+
+        generator_device = self.device if self.device.type != "mps" else torch.device("cpu")
+        split_generator = torch.Generator(device=generator_device)
+        split_generator.manual_seed(int(self.split_seed))
+        split_order = torch.randperm(count, generator=split_generator, device=self.device)
+        evaluation_pool = split_order[:holdout_size]
+        training_pool = split_order[holdout_size:]
+
+        training_generator = torch.Generator(device=generator_device)
+        training_generator.manual_seed(int(training_seed))
+        training_order = torch.randperm(
+            training_pool_size,
+            generator=training_generator,
+            device=self.device,
+        )
+        training_indices = training_pool[training_order[:n_training]]
+
+        evaluation_generator = torch.Generator(device=generator_device)
+        evaluation_generator.manual_seed(int(evaluation_seed))
+        evaluation_order = torch.randperm(
+            holdout_size,
+            generator=evaluation_generator,
+            device=self.device,
+        )
+        evaluation_indices = evaluation_pool[evaluation_order[:n_evaluation]]
+        return (
+            self._batch_from_indices(training_indices, seed=training_seed, split="training"),
+            self._batch_from_indices(evaluation_indices, seed=evaluation_seed, split="evaluation"),
+        )
+
+    def reference_decisions_for_instance_batch(self, instance_batch):
+        """Return references aligned with a dataset-index-bearing batch, if available."""
+
+        if self.reference_y is None:
+            return None
+        if instance_batch.family_identity != self.family_identity:
+            raise ValueError("Cannot align AC-OPF references for a batch from another family.")
+        indices = instance_batch.metadata.get("dataset_indices")
+        if indices is None:
+            raise ValueError("AC-OPF reference alignment requires recorded dataset_indices.")
+        index_tensor = torch.as_tensor(indices, device=self.reference_y.device, dtype=torch.long)
+        return self.reference_y[index_tensor]
+
     def sample_supervised_instances(self, n_samples, seed=2025, **kwargs):
         del kwargs
         if self.reference_y is None:
@@ -273,22 +393,35 @@ class ParametricACOPFProblem(TensorRuntimeMixin, ParametricProblemBase):
         indices = self._sample_indices(n_samples, seed)
         return self.input_samples[indices], self.reference_y[indices]
 
-    def sample_instance_batch(self, n_instances=1, seed=2025, **kwargs):
-        inputs = self.sample_instances(n_instances, seed=seed, **kwargs)
-        return ProblemInstanceBatch(
-            family=self.name,
-            inputs=inputs,
-            objectives=None,
-            n_instances=int(inputs.shape[0]),
-            metadata={
-                "seed": int(seed),
-                "requested_n_instances": int(n_instances),
-                "dataset_path": self.dataset_path,
-                "nb": self.nb,
-                "ng": self.ng,
-                "nl": self.nl,
-            },
+    def instance_batch_metadata(self, *, n_instances, seed):
+        del n_instances, seed
+        return {
+            "dataset_path": self.dataset_path,
+            "dataset_content_fingerprint": self.dataset_content_fingerprint,
+            "nb": self.nb,
+            "ng": self.ng,
+            "nl": self.nl,
+        }
+
+    def instance_identity_payload(self):
+        """Identify AC-OPF by realized case/data content and mathematical controls."""
+
+        payload = super().instance_identity_payload()
+        payload.pop("dataset_path", None)
+        payload.update(
+            {
+                "case_content_fingerprint": self.case_content_fingerprint,
+                "dataset_content_fingerprint": self.dataset_content_fingerprint,
+                "branch_constraints": self.branch_constraints,
+                "enforce_slack_angle": self.enforce_slack_angle,
+                "prediction_space": self.prediction_space,
+                "completion_config": self.completion_config,
+                "split_seed": self.split_seed,
+                "evaluation_holdout_size": self.evaluation_holdout_size,
+                "dataset_size": int(self.input_samples.shape[0]),
+            }
         )
+        return payload
 
     def get_yvars(self, y):
         y = self._as_batch_tensor(y)
@@ -504,18 +637,6 @@ class ParametricACOPFProblem(TensorRuntimeMixin, ParametricProblemBase):
         if y_partial.shape[-1] != self.nvar:
             raise ValueError("ParametricACOPFProblem currently supports full decision predictions only.")
         return y_partial
-
-    def _as_batch_tensor(self, value):
-        if not torch.is_tensor(value):
-            value = torch.as_tensor(value, device=self.device, dtype=self.dtype)
-        else:
-            value = value.to(device=self.device)
-            if value.is_floating_point():
-                value = value.to(dtype=self.dtype)
-        if value.ndim == 1:
-            value = value.unsqueeze(0)
-        return value
-
 
 def default_acopf_dataset_path(case: int = 57, samples: int = 10000):
     root = Path(__file__).resolve().parents[4]

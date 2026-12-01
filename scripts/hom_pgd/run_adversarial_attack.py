@@ -13,7 +13,7 @@ SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
-from _common import make_benchmark_entrypoint, merge_params, script_family
+from _common import make_benchmark_entrypoint, merge_params, run_script_cli, script_family
 from hom_pgd._configs import adversarial_result_label
 from homopt.experiments.hom_pgd import adversarial_attack_experiment
 
@@ -26,7 +26,6 @@ BENCHMARK = adversarial_attack_experiment
 # ---- Base config ----
 RUNTIME = {
     "device": "auto",  # "cuda:0" | "cpu" | "auto"
-    "dtype": None,
     "seed": 42,
     "download": True,
 }
@@ -146,4 +145,4 @@ run, main, OUTPUT_DIR = make_benchmark_entrypoint(
 
 
 if __name__ == "__main__":
-    main()
+    run_script_cli(main)

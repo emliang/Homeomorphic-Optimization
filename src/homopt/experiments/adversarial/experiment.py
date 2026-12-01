@@ -6,11 +6,11 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import _merged, _norm_label, _rebase_artifacts, _save_json
-from .config import _apply_auto_eps
-from .data import get_model_checkpoint
 from .workflow import adversarial_attack_workflow
-from homopt.experiments.common.io import ensure_dir
+from homopt.learning.adversarial.common import _merged, _norm_label, _rebase_artifacts, _save_json
+from homopt.learning.adversarial.config import _apply_auto_eps
+from homopt.learning.adversarial.data import get_model_checkpoint
+from homopt.utils import ensure_dir
 
 
 def _print_attack_config(attack_cfg, auto_eps_applied):
@@ -50,13 +50,13 @@ def adversarial_attack_experiment(
     single_case_subdir_by_norm=True,
     seed=42,
     device=None,
-    dtype=None,
     download=True,
     output_dir=None,
     verbose=False,
     train_log_every=1,
 ):
     """High-level adversarial experiment wrapper for single runs and norm sweeps."""
+    attack_overrides = dict(attack_overrides or {})
 
     base_params = {
         "dataset_name": dataset_name,
@@ -77,7 +77,6 @@ def adversarial_attack_experiment(
         "attack_overrides": attack_overrides,
         "seed": seed,
         "device": device,
-        "dtype": dtype,
         "download": download,
         "verbose": verbose,
         "train_log_every": train_log_every,
@@ -85,7 +84,7 @@ def adversarial_attack_experiment(
 
     def _run_case(case_params, case_output_dir, *, root_output_dir=None):
         run_params, auto_eps_value = _apply_auto_eps(case_params, auto_eps)
-        attack_cfg = dict(run_params.get("attack_overrides", {}))
+        attack_cfg = dict(run_params.get("attack_overrides") or {})
         _print_attack_config(attack_cfg, auto_eps_applied=auto_eps_value is not None)
         payload = adversarial_attack_workflow(output_dir=case_output_dir, **run_params)
         payload["artifacts"] = _rebase_artifacts(
@@ -127,7 +126,7 @@ def adversarial_attack_experiment(
             )
             case_out = None if output_dir is None else Path(output_dir) / f"norm_{_norm_label(norm)}"
             payload, run_params, auto_eps_value = _run_case(case_params, case_out, root_output_dir=output_dir)
-            summary = payload.get("attack_summary", {})
+            summary = dict(payload.get("metrics") or {}).get("attack_summary", {})
             if shared_indices is None:
                 eval_idx_art = payload.get("artifacts", {}).get("attack_eval_indices")
                 if output_dir is not None and eval_idx_art is not None:
@@ -137,7 +136,9 @@ def adversarial_attack_experiment(
             pgd = summary.get("results", {}).get("pgd", {})
             metrics["norm_results"][_norm_label(norm)] = {
                 "norm": norm,
-                "eps": auto_eps_value if auto_eps_value is not None else run_params.get("attack_overrides", {}).get("eps"),
+                "eps": auto_eps_value
+                if auto_eps_value is not None
+                else dict(run_params.get("attack_overrides") or {}).get("eps"),
                 "hom_pgd_success_rate": payload.get("objective"),
                 "pgd_success_rate": pgd.get("success_rate"),
                 "selection_mode": summary.get("selection_mode"),
@@ -163,10 +164,12 @@ def adversarial_attack_experiment(
             "artifacts": artifacts,
         }
 
-    single_out = Path(output_dir) / f"norm_{_norm_label(dict(attack_overrides or {}).get('norm', 'unknown'))}" if (output_dir is not None and single_case_subdir_by_norm) else output_dir
+    single_out = output_dir
+    if output_dir is not None and single_case_subdir_by_norm:
+        single_out = Path(output_dir) / f"norm_{_norm_label(attack_overrides.get('norm', 'unknown'))}"
     payload, run_params, auto_eps_value = _run_case(base_params, single_out, root_output_dir=output_dir)
     payload.setdefault("metrics", {})
-    payload["metrics"]["effective_attack_overrides"] = dict(run_params.get("attack_overrides", {}))
+    payload["metrics"]["effective_attack_overrides"] = dict(run_params.get("attack_overrides") or {})
     payload["metrics"]["effective_auto_eps"] = {
         "enabled": bool(dict(auto_eps or {}).get("enabled", False)),
         "force_override": bool(dict(auto_eps or {}).get("force_override", False)),
@@ -178,7 +181,7 @@ def adversarial_attack_experiment(
         payload["metrics"]["auto_eps"] = {
             "enabled": True,
             "eps": auto_eps_value,
-            "norm": run_params.get("attack_overrides", {}).get("norm"),
+            "norm": dict(run_params.get("attack_overrides") or {}).get("norm"),
         }
     return payload
 

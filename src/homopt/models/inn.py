@@ -266,24 +266,13 @@ def initialize_inn_as_identity(model):
         return model
 
 
-def _build_quadratic_terms(data, device, dtype):
-    fixed_Q = torch.as_tensor(data.fixed_Q, dtype=dtype, device=device)
-    fixed_p = torch.as_tensor(data.fixed_p, dtype=dtype, device=device)
-    return fixed_Q, fixed_p
-
-
-def _quadratic_objective(y_full, fixed_Q, fixed_p):
-    quad_term = 0.5 * torch.sum((y_full @ fixed_Q) * y_full, dim=1)
-    linear_term = torch.sum(fixed_p * y_full, dim=1)
-    return quad_term + linear_term
-
-
 def save_inn_mapping(model, save_dir, filename=INN_MODEL_FILENAME):
     target_dir = Path(save_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     model_path = target_dir / filename
-    torch.save(model, model_path)
-    return model_path
+    from .io import atomic_torch_save
+
+    return atomic_torch_save(model, model_path)
 
 
 def load_inn_mapping(path_or_dir, map_location=None):

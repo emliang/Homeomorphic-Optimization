@@ -36,8 +36,26 @@ class ParametricQP(ConvexParametricProblemBase):
             float(self.nvar) ** 0.5,
             1.0,
         )
-        self.h = _linear_ineq_offset(self.G, self.A)
+        self.h = _linear_ineq_safe_rhs(
+            self.G,
+            self.feasible_sampling_lower,
+            self.feasible_sampling_upper,
+            margin=self.feasible_constraint_margin,
+        )
         self.n_constraints = self.n_eq + self.n_ineq + 2 * self.nvar
+
+    def instance_identity_payload(self):
+        payload = super().instance_identity_payload()
+        payload.update(
+            {
+                "n_ineq": self.n_ineq,
+                "objective_quadratic": self.Q,
+                "objective_linear": self.p,
+                "inequality_matrix": self.G,
+                "inequality_rhs": self.h,
+            }
+        )
+        return payload
 
     def objective_xy(self, input_params, y, objective_batch=None):
         del input_params, objective_batch
@@ -76,6 +94,18 @@ class ParametricConvexQCQP(ParametricQP):
                 dtype=self.dtype,
             ) / max(float(self.nvar), 1.0)
             self.H = torch.diag_embed(diagonal)
+            self.h = _diagonal_quadratic_safe_rhs(
+                self.H,
+                self.G,
+                self.feasible_sampling_lower,
+                self.feasible_sampling_upper,
+                margin=self.feasible_constraint_margin,
+            )
+
+    def instance_identity_payload(self):
+        payload = super().instance_identity_payload()
+        payload["constraint_quadratic"] = self.H
+        return payload
 
     def ineq_resid(self, input_params, y, clip=True):
         del input_params
@@ -90,10 +120,26 @@ class ParametricConvexQCQP(ParametricQP):
         return torch.clamp(residual, min=0.0) if clip else residual
 
 
-def _linear_ineq_offset(G, A):
+def _linear_ineq_safe_rhs(G, lower, upper, *, margin):
+    """Upper-bound every linear residual on the feasible sampling box."""
+
     if G.numel() == 0:
         return G.new_empty((0,))
-    if A.shape[0] == 0:
-        return torch.ones(G.shape[0], device=G.device, dtype=G.dtype)
-    pinv = torch.linalg.pinv(A)
-    return torch.sum(torch.abs(G @ pinv), dim=1) + 1.0
+    endpoint_max = torch.maximum(G * lower.unsqueeze(0), G * upper.unsqueeze(0))
+    return endpoint_max.sum(dim=1) + float(margin)
+
+
+def _diagonal_quadratic_safe_rhs(H, G, lower, upper, *, margin):
+    """Upper-bound separable convex quadratic residuals on a box.
+
+    ``ParametricConvexQCQP`` deliberately samples diagonal positive-semidefinite
+    constraint matrices, so the maximum of each coordinate term is attained at
+    one of its two interval endpoints.
+    """
+
+    if G.numel() == 0:
+        return G.new_empty((0,))
+    diagonal = torch.diagonal(H, dim1=1, dim2=2)
+    lower_value = 0.5 * diagonal * lower.square().unsqueeze(0) + G * lower.unsqueeze(0)
+    upper_value = 0.5 * diagonal * upper.square().unsqueeze(0) + G * upper.unsqueeze(0)
+    return torch.maximum(lower_value, upper_value).sum(dim=1) + float(margin)

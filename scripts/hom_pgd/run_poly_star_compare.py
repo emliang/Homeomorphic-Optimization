@@ -8,7 +8,7 @@ SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
-from _common import make_benchmark_entrypoint, merge_params, script_family
+from _common import make_benchmark_entrypoint, merge_params, run_script_cli, script_family
 from hom_pgd._configs import poly_star_base_params, poly_star_result_label
 from homopt.experiments.hom_pgd import poly_star_benchmark
 
@@ -45,4 +45,4 @@ run, main, OUTPUT_DIR = make_benchmark_entrypoint(
 
 
 if __name__ == "__main__":
-    main()
+    run_script_cli(main)

@@ -26,6 +26,7 @@ def local_log_stretch_loss(
     forward_fn,
     z_tensor,
     *,
+    generator=None,
     num_directions=8,
     fd_eps=1e-3,
     domain_shape="ball",
@@ -42,13 +43,22 @@ def local_log_stretch_loss(
 
     as a directional local stretch estimate. The returned loss applies
     ``log(stretch + log_eps)`` for numerical stability, then aggregates across
-    directions by ``max``, ``mean``, or ``spread`` (max-min).
+    directions by ``max``, ``mean``, or ``spread`` (max-min). When supplied,
+    ``generator`` controls the sampled directions without consuming the
+    process-global torch RNG.
     """
 
     if int(num_directions) <= 0:
         raise ValueError("num_directions must be positive.")
     batch_size, n_dim = z_tensor.shape
-    dirs = torch.randn(batch_size, int(num_directions), n_dim, device=z_tensor.device, dtype=z_tensor.dtype)
+    dirs = torch.randn(
+        batch_size,
+        int(num_directions),
+        n_dim,
+        device=z_tensor.device,
+        dtype=z_tensor.dtype,
+        generator=generator,
+    )
     dirs = dirs / torch.norm(dirs, dim=-1, p=2, keepdim=True).clamp_min(1e-12)
 
     z_base = z_tensor.unsqueeze(1)

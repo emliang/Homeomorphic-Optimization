@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from time import perf_counter
 
 import torch
 
+from homopt.experiments.common.splits import verify_disjoint_instance_split
 from homopt.records.artifacts import artifact_root
 from homopt.experiments.common.runtime import as_builtin
 from homopt.learning.training import prepare_learning_mapping
-from homopt.optim import INNPGDOptimizer
+from homopt.optim import INNPGDOptimizer, execute_parametric_optimizer
+from homopt.problems import ParametricProblemBase, require_parametric_family
+from homopt.problems.instances import ProblemInstanceBatch
 from homopt.solvers import JCCDCOPFCVaRSolver, JCCDCOPFRobustScenarioSolver, JCCDCOPFSolver, solve_exact_result
 
 from .reports import build_jcc_solver_method_row, build_jcc_solver_record
@@ -76,6 +78,8 @@ def _run_jcc_baseline_solver(problem, solver_name, *, solver_factory, solver_con
         "objective_value": as_builtin(result.get("objective")),
         "objective": as_builtin(result.get("objective")),
         "feasibility_rate": as_builtin(extras.get("feasibility_rate")),
+        "chance_violation": as_builtin(result.get("violation")),
+        "violation": as_builtin(result.get("violation")),
         "chance_satisfied": bool(
             result.get("feasible")
             if result.get("feasible") is not None
@@ -87,6 +91,15 @@ def _run_jcc_baseline_solver(problem, solver_name, *, solver_factory, solver_con
             else extras.get("chance_constraint_satisfied", False)
         ),
         "x_optimal": result.get("solution"),
+        **{
+            key: as_builtin(extras.get(key))
+            for key in (
+                "selected_scenario_rate",
+                "n_feasible_scenarios",
+                "required_feasible_scenarios",
+            )
+            if extras.get(key) is not None
+        },
     }
 
 
@@ -116,52 +129,107 @@ def _run_jcc_solver_suite(
             _print_jcc_solver_row(record)
     return solver_results, records, comparison_rows
 
-class _JCCINNPGDAdapter:
+
+class _JCCINNPGDAdapter(ParametricProblemBase):
     """Adapter exposing the shared INN-PGD training contract for JCC-DC-OPF."""
 
-    # The INN training penalty remains a smooth scenario-wise surrogate, but
-    # optimizer repair and bisection must enforce the actual sampled chance
-    # constraint used for final comparison.
-    training_constraint_surrogate = "scenario_max_residual_v1"
+    name = "jcc_inn_training_view"
+
+    # This is a training-only channel. Optimizer repair, bisection, and final
+    # comparison always evaluate the exact sampled chance constraint below.
+    training_constraint_surrogate = "robust_sum_of_scenario_max_residuals_v1"
+    training_surrogate_mode = "robust"
     bisection_feasibility_metric = "sampled_chance_constraint_v1"
     final_evaluation_metric = "sampled_chance_feasibility_rate_v1"
 
-    def __init__(self, problem):
-        self.problem = problem
-        self.nvar = int(problem.nvar)
-        self.n_bus = int(problem.n_bus)
-        self.n_scenarios = int(problem.n_scenarios)
-        self.npara = self.n_bus
-        self.n_qua = self.n_scenarios
-        self.device = getattr(problem, "device", torch.device("cpu"))
+    def __init__(self, problem_family, *, training_config=None):
+        self.problem_family = require_parametric_family(
+            problem_family,
+            consumer="JCC INN-PGD training/control flow",
+        )
+        self.nvar = int(self.problem_family.nvar)
+        self.n_bus = int(self.problem_family.n_bus)
+        self.n_scenarios = int(self.problem_family.n_scenarios)
+        self.device = getattr(self.problem_family, "device", torch.device("cpu"))
         # The mapping, latent coordinates, and sampled scenarios must follow
         # the runtime dtype selected for the underlying JCC problem.
-        self.dtype = getattr(problem, "dtype", None)
+        self.dtype = getattr(self.problem_family, "dtype", None)
         if self.dtype is None:
-            self.dtype = getattr(getattr(problem, "P_min", None), "dtype", torch.float32)
-        self._sample_counter = 0
+            self.dtype = getattr(
+                getattr(self.problem_family, "P_min", None),
+                "dtype",
+                torch.float32,
+            )
+        surrogate = _normalize_jcc_inn_training_surrogate(training_config)
+        self.training_constraint_surrogate = surrogate["name"]
+        self.training_surrogate_mode = surrogate["mode"]
+        self.training_surrogate_temperature = surrogate.get("temperature")
+        self.training_surrogate_abs_smoothing = surrogate.get("abs_smoothing")
+
+    def instance_identity_payload(self):
+        """Bind this training view to both JCC data and its surrogate semantics."""
+
+        source_identity = self.problem_family.family_identity
+        if not hasattr(source_identity, "to_dict"):
+            raise TypeError("JCC INN training requires a provenance-bearing problem family identity.")
+        return {
+            "implementation": f"{type(self).__module__}.{type(self).__qualname__}",
+            "name": self.name,
+            "nvar": int(self.nvar),
+            "source_problem_family": source_identity.to_dict(),
+            "training_constraint_surrogate": self.training_constraint_surrogate,
+            "training_surrogate_mode": self.training_surrogate_mode,
+            "training_surrogate_temperature": self.training_surrogate_temperature,
+            "training_surrogate_abs_smoothing": self.training_surrogate_abs_smoothing,
+            "bisection_feasibility_metric": self.bisection_feasibility_metric,
+            "final_evaluation_metric": self.final_evaluation_metric,
+        }
 
     def to_device(self, device):
-        self.problem.to_device(device)
-        self.device = device
+        self.problem_family.to_device(device)
+        self.device = torch.device(device)
         return self
 
-    def generate_problem_samples_torch(self, n_samples=1, sample_obj=False, device=None, dtype=None):
-        del sample_obj
-        device = self.device if device is None else device
-        dtype = self.dtype if dtype is None else dtype
-        seed = int(self.problem.config.get("seed", 2025)) + self._sample_counter
-        self._sample_counter += 1
-        samples = self.problem.sample_instances(n_samples, seed=seed)
-        return samples.to(device=device, dtype=dtype), None
+    def sample_instances(self, n_samples, seed=2025, **kwargs):
+        """Sample actual JCC scenarios under this provenance-bearing training view."""
 
-    def sample_instance_batch(self, n_instances=1, seed=2025, **kwargs):
-        return self.problem.sample_instance_batch(n_instances=n_instances, seed=seed, **kwargs)
+        device = kwargs.pop("device", self.device)
+        dtype = kwargs.pop("dtype", self.dtype)
+        samples = self.problem_family.sample_instances(n_samples, seed=seed, **kwargs)
+        return samples.to(device=device, dtype=dtype)
+
+    def instance_batch_metadata(self, *, n_instances, seed):
+        source_metadata = self.problem_family.instance_batch_metadata(
+            n_instances=n_instances,
+            seed=seed,
+        )
+        source_identity = self.problem_family.family_identity
+        return {
+            **dict(source_metadata or {}),
+            "training_view": "jcc_inn_training_view_v1",
+            "source_problem_family_identity": source_identity.to_dict(),
+        }
+
+    def conditioning_layout(self, input_params):
+        """Describe scenario-token inputs without assigning QCQP semantics to them."""
+
+        layout = super().conditioning_layout(input_params)
+        expected_shape = (int(self.n_scenarios), int(self.n_bus))
+        if tuple(layout["input_shape"]) != expected_shape:
+            raise ValueError(
+                "JCC INN conditioning inputs must be scenario-token tensors: "
+                f"expected {expected_shape}, got {tuple(layout['input_shape'])}."
+            )
+        return {
+            **layout,
+            "kind": "jcc_scenario_tokens",
+            "supported_encoders": ("none", "mlp", "pi"),
+        }
 
     def scale(self, input_batch, x):
         del input_batch
-        p_min = self.problem.P_min.to(device=x.device, dtype=x.dtype).unsqueeze(0)
-        p_max = self.problem.P_max.to(device=x.device, dtype=x.dtype).unsqueeze(0)
+        p_min = self.problem_family.P_min.to(device=x.device, dtype=x.dtype).unsqueeze(0)
+        p_max = self.problem_family.P_max.to(device=x.device, dtype=x.dtype).unsqueeze(0)
         return (x + 1.0) * 0.5 * (p_max - p_min) + p_min
 
     def complete_partial(self, input_batch, x_scaled):
@@ -169,29 +237,48 @@ class _JCCINNPGDAdapter:
         return x_scaled
 
     def ineq_resid(self, input_batch, x, clip=True):
-        scenario_batch = self.problem._coerce_scenario_batch(input_batch, x.device, batch_size=x.shape[0])
-        if scenario_batch is None:
-            return self.problem.robust_constraint_x(x, clip=clip)
-        scenario_max_residuals = [
-            self.problem.compute_scenario_k_residual(scenario_batch[:, scenario_idx, :], x, clip=clip).max(
-                dim=1,
-                keepdim=True,
-            )[0]
-            for scenario_idx in range(self.n_scenarios)
-        ]
-        return torch.cat(scenario_max_residuals, dim=1)
+        if self.training_surrogate_mode == "robust":
+            # The INN trainer sums the returned columns, so this is exactly a
+            # robust sum of every scenario's positive maximum residual.
+            scenario_max_residuals = [
+                self.problem_family.compute_scenario_k_residual_xy(
+                    input_batch,
+                    x,
+                    scenario_idx,
+                    clip=clip,
+                ).max(dim=1, keepdim=True)[0]
+                for scenario_idx in range(self.n_scenarios)
+            ]
+            return torch.cat(scenario_max_residuals, dim=1)
+
+        temperature = float(self.training_surrogate_temperature)
+        scenario_scores = []
+        for scenario_idx in range(self.n_scenarios):
+            signed_residuals = self.problem_family.compute_scenario_k_residual_xy(
+                input_batch,
+                x,
+                scenario_idx,
+                clip=False,
+                smooth_abs_smoothing=float(self.training_surrogate_abs_smoothing),
+            )
+            scenario_scores.append(
+                temperature
+                * torch.logsumexp(signed_residuals / temperature, dim=1, keepdim=True)
+            )
+        smooth_violation_fraction = torch.sigmoid(
+            torch.cat(scenario_scores, dim=1) / temperature
+        ).mean(dim=1, keepdim=True)
+        residual = smooth_violation_fraction - float(self.problem_family.config["epsilon"])
+        if not clip:
+            return residual
+        # The INN trainer expects a nonnegative penalty.  Softplus keeps this
+        # final positive-part approximation smooth as well; a hard clamp here
+        # would reintroduce a kink at the chance boundary.
+        return temperature * torch.nn.functional.softplus(residual / temperature)
 
     def chance_violation(self, input_batch, x, clip=True):
-        scenario_batch = self.problem._coerce_scenario_batch(
-            input_batch,
-            x.device,
-            batch_size=x.shape[0],
-            dtype=x.dtype,
-        )
-        scenario_feasibility = self.problem.compute_scenario_feasibility(x, scenario_batch=scenario_batch)
-        feasibility_rate = scenario_feasibility.mean(dim=1, keepdim=True)
-        residual = (1.0 - float(self.problem.config["epsilon"])) - feasibility_rate
-        return torch.clamp(residual, min=0) if clip else residual
+        metrics = self.problem_family.evaluate_chance_xy(input_batch, x)
+        return metrics["chance_violation"] if clip else metrics["chance_residual"]
 
     def check_feasibility(self, input_batch, x):
         return self.chance_violation(input_batch, x, clip=True)
@@ -199,25 +286,96 @@ class _JCCINNPGDAdapter:
     def violations(self, input_batch, x):
         return self.chance_violation(input_batch, x, clip=True)
 
-    def objective(self, x):
-        return self.problem.objective_x(x)
+    def objective_xy(self, input_params, x, objective_batch=None):
+        """Expose an explicit-instance objective to INN-PGD's parametric path."""
+
+        return self.problem_family.objective_xy(
+            input_params,
+            x,
+            objective_batch=objective_batch,
+        )
+
+    def constraint_residual_xy(self, input_params, x, clip=True):
+        return self.chance_violation(input_params, x, clip=clip)
 
     def training_record_metadata(self):
-        return {
+        metadata = {
             "constraint_surrogate": self.training_constraint_surrogate,
+            "training_constraint_surrogate": self.training_constraint_surrogate,
+            "training_surrogate_mode": self.training_surrogate_mode,
             "bisection_feasibility_metric": self.bisection_feasibility_metric,
             "final_evaluation_metric": self.final_evaluation_metric,
-            "chance_epsilon": float(self.problem.config["epsilon"]),
+            "chance_epsilon": float(self.problem_family.config["epsilon"]),
         }
+        if self.training_surrogate_mode == "smooth_epsilon_aware":
+            metadata.update(
+                {
+                    "training_surrogate_temperature": self.training_surrogate_temperature,
+                    "training_surrogate_abs_smoothing": self.training_surrogate_abs_smoothing,
+                }
+            )
+        return metadata
+
+
+def _normalize_jcc_inn_training_surrogate(config):
+    """Resolve the INN training surrogate without affecting exact evaluation."""
+
+    options = dict(config or {})
+    mode = str(options.get("training_constraint_surrogate", "robust")).strip().lower()
+    if mode not in {"robust", "smooth_epsilon_aware"}:
+        raise ValueError(
+            "Unsupported train_config.training_constraint_surrogate "
+            f"{options.get('training_constraint_surrogate')!r}; use 'robust' or "
+            "'smooth_epsilon_aware'."
+        )
+    smooth_keys = {
+        "training_surrogate_temperature",
+        "training_surrogate_abs_smoothing",
+    }
+    supplied_smooth_keys = smooth_keys.intersection(options)
+    if mode == "robust":
+        if supplied_smooth_keys:
+            raise ValueError(
+                "train_config.training_surrogate_temperature and "
+                "training_surrogate_abs_smoothing are meaningful only when "
+                "training_constraint_surrogate='smooth_epsilon_aware'."
+            )
+        return {
+            "mode": mode,
+            "name": "robust_sum_of_scenario_max_residuals_v1",
+        }
+
+    missing = sorted(smooth_keys.difference(options))
+    if missing:
+        raise ValueError(
+            "train_config.training_constraint_surrogate='smooth_epsilon_aware' "
+            f"requires explicit {missing}."
+        )
+    temperature = float(options["training_surrogate_temperature"])
+    abs_smoothing = float(options["training_surrogate_abs_smoothing"])
+    if temperature <= 0.0 or abs_smoothing <= 0.0:
+        raise ValueError(
+            "JCC INN smooth training surrogate temperature and abs smoothing must be positive."
+        )
+    return {
+        "mode": mode,
+        "name": "smooth_epsilon_aware_chance_violation_v1",
+        "temperature": temperature,
+        "abs_smoothing": abs_smoothing,
+    }
 
 
 def _reject_jcc_model_training_keys(config, *, context):
-    training_keys = {"n_samples", "batch_size", "total_iteration"}
+    training_keys = {"n_samples", "batch_size", "total_iteration", "training_seed"}
     invalid = sorted(training_keys.intersection((config or {}).keys()))
     if invalid:
         raise ValueError(
             f"{context} contains training keys {invalid}; "
             "use train_config instead."
+        )
+    if "c_samples" in (config or {}):
+        raise ValueError(
+            f"{context} uses retired c_samples; set train_config.n_samples instead."
         )
 
 
@@ -238,6 +396,20 @@ def _normalize_jcc_inn_configs(
     model_cfg = dict(model_config)
     train_cfg = dict(train_config)
     optimizer_cfg = dict(optimizer_config)
+    training_surrogate = _normalize_jcc_inn_training_surrogate(train_cfg)
+    train_cfg["training_constraint_surrogate"] = training_surrogate["mode"]
+    if training_surrogate["mode"] == "smooth_epsilon_aware":
+        train_cfg["training_surrogate_temperature"] = training_surrogate["temperature"]
+        train_cfg["training_surrogate_abs_smoothing"] = training_surrogate["abs_smoothing"]
+    if "training_seed" not in train_cfg:
+        raise ValueError(
+            "JCC INN-PGD requires an explicit train_config.training_seed; "
+            "the top-level seed is reserved for the shared evaluation-instance batch."
+        )
+    try:
+        train_cfg["training_seed"] = int(train_cfg["training_seed"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("train_config.training_seed must be an integer.") from exc
     if "max_iterations" in optimizer_cfg:
         raise ValueError("optimizer_config must not set max_iterations; use top-level max_iterations.")
     if max_iterations is not None:
@@ -262,8 +434,23 @@ def _jcc_inn_initial_latent(adapter, input_params, *, mode="center", radius=1.0,
     )
 
 
+def _last_batched_trajectory_values(trajectory, *, batch_size, name):
+    """Return the last recorded value for every member of a batched run."""
+
+    values = torch.as_tensor(trajectory).detach().cpu().reshape(-1)
+    batch_size = int(batch_size)
+    if batch_size < 1:
+        raise ValueError(f"{name} requires a positive batch size, got {batch_size}.")
+    if values.numel() % batch_size != 0:
+        raise ValueError(
+            f"{name} contains {values.numel()} values, which is not divisible by "
+            f"num_test_instance={batch_size}."
+        )
+    return values.reshape(-1, batch_size)[-1]
+
+
 def _run_jcc_inn_pgd_variant(
-    problem,
+    problem_family,
     *,
     output_dir,
     seed,
@@ -273,19 +460,39 @@ def _run_jcc_inn_pgd_variant(
     model_config=None,
     optimizer_config=None,
     train_config=None,
+    instance_batch,
 ):
-    adapter = _JCCINNPGDAdapter(problem)
-    if adapter.nvar < 2:
-        raise ValueError(
-            "JCC INN-PGD requires at least two active decision variables for the current INN flow. "
-            "Use a larger OPF case such as 57-bus or disable run_inn_pgd for 30-bus smoke runs."
-        )
     model_cfg, optimizer_cfg, train_cfg = _normalize_jcc_inn_configs(
         max_iterations=max_iterations,
         model_config=model_config,
         optimizer_config=optimizer_config,
         train_config=train_config,
     )
+    if int(train_cfg["training_seed"]) == int(seed):
+        raise ValueError(
+            "JCC INN train_config.training_seed must differ from the top-level seed, "
+            "which samples the shared evaluation-instance batch."
+        )
+    adapter = _JCCINNPGDAdapter(problem_family, training_config=train_cfg)
+    if adapter.nvar < 2:
+        raise ValueError(
+            "JCC INN-PGD requires at least two active decision variables for the current INN flow. "
+            "Use a larger OPF case such as 57-bus or disable INN-PGD for 30-bus smoke runs."
+        )
+    if not hasattr(instance_batch, "inputs") or not torch.is_tensor(instance_batch.inputs):
+        raise TypeError("instance_batch must expose sampled JCC inputs as a tensor.")
+    batch_size = int(instance_batch.inputs.shape[0])
+    if batch_size != int(num_test_instance):
+        raise ValueError(
+            "The supplied JCC instance_batch does not match num_test_instance: "
+            f"batch={batch_size}, requested={int(num_test_instance)}."
+        )
+    batch_identity = getattr(instance_batch, "family_identity", None)
+    family_identity = getattr(problem_family, "family_identity", None)
+    if batch_identity is None or family_identity is None or batch_identity != family_identity:
+        raise ValueError(
+            "JCC INN-PGD requires an instance_batch sampled from this provenance-bearing problem family."
+        )
     artifact_dir = artifact_root(output_dir)
     save_dir = (
         artifact_dir / "jcc_inn_pgd"
@@ -296,8 +503,8 @@ def _run_jcc_inn_pgd_variant(
         "problem_family": "jcc_opf",
         "n_bus": int(adapter.n_bus),
         "n_scenarios": int(adapter.n_scenarios),
-        "pglib_case_name": problem.config.get("pglib_case_name"),
-        "pglib_data_dir": problem.config.get("pglib_data_dir"),
+        "pglib_case_name": problem_family.config.get("pglib_case_name"),
+        "pglib_data_dir": problem_family.config.get("pglib_data_dir"),
     }
     training_resource = prepare_learning_mapping(
         "inn",
@@ -315,36 +522,34 @@ def _run_jcc_inn_pgd_variant(
     training_record = training_resource["training_record"]
     model_path = training_resource["model_path"]
     record_path = training_resource["record_path"]
-    expected_surrogate = getattr(adapter, "training_constraint_surrogate", None)
-    recorded_surrogate = training_record.get("constraint_surrogate")
-    if (
-        (not retrain)
-        and expected_surrogate is not None
-        and recorded_surrogate is not None
-        and recorded_surrogate != expected_surrogate
-    ):
-        print(
-            "[HomOPT] Ignoring stale JCC INN checkpoint: "
-            "training constraint surrogate changed; retraining."
-        )
-        training_resource = prepare_learning_mapping(
-            "inn",
-            adapter,
-            problem_args=problem_args,
-            model_args=model_cfg,
-            train_args=train_cfg,
-            save_dir=save_dir,
-            retrain=True,
-            runtime_device=adapter.device,
-            runtime_dtype=adapter.dtype,
-            ensure_results_save_freq=True,
-        )
-        model = training_resource["model"]
-        training_record = training_resource["training_record"]
-        model_path = training_resource["model_path"]
-        record_path = training_resource["record_path"]
-    instance_batch = adapter.sample_instance_batch(n_instances=int(num_test_instance), seed=seed)
+    train_test_split = verify_disjoint_instance_split(
+        training_record,
+        instance_batch,
+        training_seed=train_cfg["training_seed"],
+        evaluation_seed=seed,
+        expected_training_family_identity=adapter.family_identity.to_dict(),
+        experiment_name="JCC INN",
+    )
     inputs = instance_batch.inputs.to(device=adapter.device, dtype=adapter.dtype)
+    source_identity = problem_family.family_identity
+    source_identity_payload = (
+        source_identity.to_dict() if hasattr(source_identity, "to_dict") else None
+    )
+    execution_batch = ProblemInstanceBatch(
+        family=str(getattr(adapter, "name", type(adapter).__name__)),
+        inputs=inputs,
+        objectives=getattr(instance_batch, "objectives", None),
+        n_instances=int(num_test_instance),
+        metadata={
+            **dict(getattr(instance_batch, "metadata", {}) or {}),
+            **(
+                {"source_problem_family_identity": source_identity_payload}
+                if source_identity_payload is not None
+                else {}
+            ),
+        },
+        family_identity=adapter.family_identity,
+    )
     initial_latent = _jcc_inn_initial_latent(
         adapter,
         inputs,
@@ -352,32 +557,49 @@ def _run_jcc_inn_pgd_variant(
         radius=optimizer_cfg.get("initial_latent_radius", 1.0),
         seed=seed,
     )
-    optimizer = INNPGDOptimizer(problem=adapter, paras=optimizer_cfg, model=model)
-    run_start_time = perf_counter()
-    x_opt, decision_traj, latent_traj, obj_traj, cons_traj, per_iter_time = optimizer.optimize(
+    optimizer = INNPGDOptimizer(problem=adapter, params=optimizer_cfg, model=model)
+    execution = execute_parametric_optimizer(
+        optimizer,
         initial_point=initial_latent,
-        input_params=inputs,
+        instance_batch=execution_batch,
         seed=seed,
     )
-    total_wall_time = perf_counter() - run_start_time
-    final_objective_tensor = obj_traj.detach().cpu()[-1].reshape(-1)
-    final_violation_tensor = cons_traj.detach().cpu()[-1].reshape(-1)
+    run_result = execution.result
+    x_opt = run_result.final_decision
+    decision_traj = run_result.decision_trajectory
+    latent_traj = run_result.latent_trajectory
+    obj_traj = run_result.objective_trajectory
+    cons_traj = run_result.violation_trajectory
+    per_iter_time = run_result.per_iter_time
+    total_wall_time = execution.total_wall_time
+    final_objective_tensor = _last_batched_trajectory_values(
+        obj_traj,
+        batch_size=int(num_test_instance),
+        name="JCC INN-PGD objective trajectory",
+    )
+    final_violation_tensor = _last_batched_trajectory_values(
+        cons_traj,
+        batch_size=int(num_test_instance),
+        name="JCC INN-PGD violation trajectory",
+    )
     finite_solution = bool(torch.isfinite(x_opt).all().item())
     finite_objective = bool(torch.isfinite(final_objective_tensor).all().item())
     finite_violation = bool(torch.isfinite(final_violation_tensor).all().item())
     final_objective = float(final_objective_tensor.mean().item()) if finite_objective else None
     final_violation = float(final_violation_tensor.max().item()) if finite_violation else None
-    chance_epsilon = float(problem.config["epsilon"])
+    chance_epsilon = float(problem_family.config["epsilon"])
     per_instance_chance_feasibility_rates = None
+    per_instance_chance_violations = None
     worst_instance_chance_feasibility_rate = 0.0
     with torch.inference_mode():
         if finite_solution:
-            scenario_feasibility = problem.compute_scenario_feasibility(x_opt, scenario_batch=inputs)
+            scenario_feasibility = problem_family.compute_scenario_feasibility_xy(inputs, x_opt)
             per_instance_rates = scenario_feasibility.mean(dim=1)
             per_instance_chance_feasibility_rates = per_instance_rates.detach().cpu().tolist()
             chance_feasibility_rate = float(per_instance_rates.mean().item())
             worst_instance_chance_feasibility_rate = float(per_instance_rates.min().item())
             chance_violation = torch.clamp((1.0 - chance_epsilon) - per_instance_rates, min=0)
+            per_instance_chance_violations = chance_violation.detach().cpu().tolist()
             violation = float(chance_violation.max().item())
         else:
             chance_feasibility_rate = 0.0
@@ -393,7 +615,7 @@ def _run_jcc_inn_pgd_variant(
         if not finite_violation:
             failed_parts.append("violation")
         nonfinite_reason = "non-finite " + ", ".join(failed_parts)
-    return {
+    payload = {
         "x_opt": x_opt.detach().cpu().numpy() if finite_solution else None,
         "obj_traj": obj_traj.detach().cpu().numpy(),
         "cons_traj": cons_traj.detach().cpu().numpy(),
@@ -403,10 +625,18 @@ def _run_jcc_inn_pgd_variant(
         "final_violation": final_violation,
         "chance_feasibility_rate": chance_feasibility_rate,
         "per_instance_chance_feasibility_rates": per_instance_chance_feasibility_rates,
+        "per_instance_chance_violations": per_instance_chance_violations,
         "worst_instance_chance_feasibility_rate": worst_instance_chance_feasibility_rate,
         "violation": violation,
         "feasible": status == "completed" and violation <= 1e-12,
         "training_constraint_surrogate": getattr(adapter, "training_constraint_surrogate", None),
+        "training_surrogate_mode": getattr(adapter, "training_surrogate_mode", None),
+        "training_surrogate_temperature": getattr(
+            adapter, "training_surrogate_temperature", None
+        ),
+        "training_surrogate_abs_smoothing": getattr(
+            adapter, "training_surrogate_abs_smoothing", None
+        ),
         "bisection_feasibility_metric": getattr(adapter, "bisection_feasibility_metric", None),
         "final_evaluation_metric": getattr(adapter, "final_evaluation_metric", None),
         "chance_epsilon": chance_epsilon,
@@ -420,7 +650,60 @@ def _run_jcc_inn_pgd_variant(
         "training_record_path": str(record_path),
         "model_path": str(model_path),
         "train_config": train_cfg,
+        "train_test_split": train_test_split,
     }
+    if int(num_test_instance) > 1:
+        per_instance_iter_time = [float(value) / int(num_test_instance) for value in per_iter_time]
+        per_instance_wall_time = float(total_wall_time) / int(num_test_instance)
+        x_opt_cpu = x_opt.detach().cpu().numpy() if finite_solution else None
+        per_instance_records = []
+        for instance_idx in range(int(num_test_instance)):
+            chance_rate = (
+                float(per_instance_chance_feasibility_rates[instance_idx])
+                if per_instance_chance_feasibility_rates is not None
+                else 0.0
+            )
+            chance_violation = (
+                float(per_instance_chance_violations[instance_idx])
+                if per_instance_chance_violations is not None
+                else float(1.0 - chance_epsilon)
+            )
+            per_instance_records.append(
+                {
+                    "instance_index": int(instance_idx),
+                    "x_opt": None if x_opt_cpu is None else x_opt_cpu[instance_idx : instance_idx + 1],
+                    "iter_time": list(per_instance_iter_time),
+                    "total_wall_time": per_instance_wall_time,
+                    "final_objective": (
+                        float(final_objective_tensor[instance_idx].item()) if finite_objective else None
+                    ),
+                    # The comparison row must use the actual sampled chance
+                    # constraint, not the optimization-channel surrogate.
+                    "final_violation": chance_violation,
+                    "chance_feasibility_rate": chance_rate,
+                    "violation": chance_violation,
+                    "feasible": status == "completed" and chance_violation <= 1e-12,
+                    "status": status,
+                    "training_constraint_surrogate": getattr(
+                        adapter, "training_constraint_surrogate", None
+                    ),
+                    "training_surrogate_mode": getattr(adapter, "training_surrogate_mode", None),
+                    "training_surrogate_temperature": getattr(
+                        adapter, "training_surrogate_temperature", None
+                    ),
+                    "training_surrogate_abs_smoothing": getattr(
+                        adapter, "training_surrogate_abs_smoothing", None
+                    ),
+                    "bisection_feasibility_metric": getattr(
+                        adapter, "bisection_feasibility_metric", None
+                    ),
+                    "final_evaluation_metric": getattr(adapter, "final_evaluation_metric", None),
+                    "chance_epsilon": chance_epsilon,
+                    "runtime_allocation": "equal_split_of_batched_wall_time_v1",
+                }
+            )
+        payload["per_instance_records"] = per_instance_records
+    return payload
 
 
 __all__ = [

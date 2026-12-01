@@ -5,6 +5,24 @@ from __future__ import annotations
 import copy
 
 
+# Gauge-map construction belongs to the methods that actually consume a map,
+# rather than to the shared primal-optimizer configuration.  These names are
+# intentionally kept separate from ``ALM_FAMILY_ALGORITHMS`` below: ``RD`` is
+# map-dependent but not an ALM method, while several ALM variants are x-space.
+HOM_MAPPING_ALGORITHMS = frozenset({"Hom-PGD", "RD", "Hom-ALM", "Prox-Hom-ALM"})
+HOM_MAPPING_CONFIG_KEYS = frozenset(
+    {
+        "hom_p_norm",
+        "smooth",
+        "hom_map_smooth_scope",
+        "hom_map_smooth_tie_tol",
+        "hom_map_smooth_temperature",
+        "general_bisection_epsilon",
+        "general_bisection_max_iterations",
+    }
+)
+
+
 def merged(base, overrides=None):
     if base is None:
         payload = {}
@@ -25,6 +43,161 @@ def deep_merged(base, overrides=None):
         else:
             payload[key] = copy.deepcopy(value)
     return payload
+
+
+def resolve_method_owned_mapping_config_groups(
+    *,
+    algorithms,
+    common_config=None,
+    algorithm_config=None,
+    mapping_config=None,
+    defaults=None,
+    mapping_algorithms=HOM_MAPPING_ALGORITHMS,
+    allowed_mapping_keys=HOM_MAPPING_CONFIG_KEYS,
+    recognized_mapping_algorithms=HOM_MAPPING_ALGORITHMS,
+    family_name=None,
+):
+    """Resolve canonical, method-owned map settings for one benchmark family.
+
+    Each benchmark supplies the map-dependent algorithms it can construct and
+    the exact controls its map consumes.  The resolver owns the common schema
+    rules: no map controls in optimizer groups, no no-op controls, complete
+    per-method records, and materialized defaults.
+
+    The returned mapping has three explicit fields:
+
+    ``common_config``
+        Shared optimizer controls.  Map controls here are rejected rather than
+        copied to every selected method.
+    ``algorithm_config``
+        Per-optimizer controls.  Map controls here are likewise rejected.
+    ``mapping_config``
+        Fully resolved map settings, keyed by map-dependent method.
+
+    ``recognized_mapping_algorithms`` is the global set used to distinguish a
+    selected x-space algorithm from a selected map-dependent algorithm which
+    this benchmark cannot construct.
+    """
+
+    mapping_algorithms = frozenset(mapping_algorithms or ())
+    allowed_mapping_keys = frozenset(allowed_mapping_keys or ())
+    recognized_mapping_algorithms = frozenset(recognized_mapping_algorithms or ())
+    family_label = "mapping" if family_name is None else str(family_name)
+    family_prefix = "" if family_name is None else f"{family_label} "
+    if not mapping_algorithms.issubset(recognized_mapping_algorithms):
+        raise ValueError("mapping_algorithms must be a subset of recognized_mapping_algorithms.")
+
+    if mapping_config is not None and not isinstance(mapping_config, dict):
+        raise TypeError("mapping_config must be a mapping keyed by algorithm name.")
+
+    active_algorithms = list(algorithms or ())
+    normalized_common = deep_merged(None, common_config)
+    normalized_algorithm = deep_merged(None, algorithm_config)
+    normalized_mapping = deep_merged(None, mapping_config)
+    default_mapping = deep_merged(None, defaults)
+
+    unsupported_selected_maps = sorted(
+        name
+        for name in active_algorithms
+        if name in recognized_mapping_algorithms and name not in mapping_algorithms
+    )
+    if unsupported_selected_maps:
+        raise ValueError(
+            f"{family_label} does not provide map construction for {unsupported_selected_maps}; "
+            f"supported map-dependent methods are {sorted(mapping_algorithms)!r}."
+        )
+
+    unknown_mapping_algorithms = sorted(set(normalized_mapping) - mapping_algorithms)
+    if unknown_mapping_algorithms:
+        raise ValueError(
+            f"{family_label} mapping_config is only valid for map-dependent algorithms "
+            f"{sorted(mapping_algorithms)!r}; got {unknown_mapping_algorithms!r}."
+        )
+    for name, config in normalized_mapping.items():
+        if not isinstance(config, dict):
+            raise TypeError(f"mapping_config for {name} must be a mapping.")
+        unsupported = sorted(set(config) - allowed_mapping_keys)
+        if unsupported:
+            raise ValueError(f"Unsupported {family_label} mapping_config keys for {name}: {unsupported}.")
+
+    unsupported_mapping_controls = HOM_MAPPING_CONFIG_KEYS - allowed_mapping_keys
+    misplaced_unsupported_common = sorted(set(normalized_common) & unsupported_mapping_controls)
+    if misplaced_unsupported_common:
+        raise ValueError(
+            f"{family_label} does not support map-only controls {misplaced_unsupported_common}. "
+            f"Use only mapping_config keys {sorted(allowed_mapping_keys)!r}."
+        )
+    for name, config in normalized_algorithm.items():
+        if not isinstance(config, dict):
+            continue
+        misplaced_unsupported = sorted(set(config) & unsupported_mapping_controls)
+        if misplaced_unsupported:
+            raise ValueError(
+                f"algorithm_config for {name} contains {family_label}-unsupported map controls "
+                f"{misplaced_unsupported}."
+            )
+    misplaced_common = sorted(set(normalized_common) & allowed_mapping_keys)
+    if misplaced_common:
+        raise ValueError(
+            f"common_config contains {family_prefix}map-only controls "
+            f"{misplaced_common}. Move them to mapping_config[method]."
+        )
+    for name, config in normalized_algorithm.items():
+        if not isinstance(config, dict):
+            continue
+        misplaced = sorted(set(config) & allowed_mapping_keys)
+        if misplaced:
+            raise ValueError(
+                f"algorithm_config for {name} contains {family_prefix}map-only controls {misplaced}. "
+                "Move them to mapping_config[method]."
+            )
+
+    selected_mapping_algorithms = [
+        name for name in active_algorithms if name in mapping_algorithms
+    ]
+    if normalized_mapping:
+        missing = [name for name in selected_mapping_algorithms if name not in normalized_mapping]
+        if missing:
+            raise ValueError(
+                "mapping_config must provide one entry for every selected map-dependent algorithm; "
+                f"missing {missing!r}."
+            )
+        resolved_mapping = {
+            name: deep_merged(default_mapping, config)
+            for name, config in normalized_mapping.items()
+        }
+    else:
+        resolved_mapping = {
+            name: deep_merged(default_mapping)
+            for name in selected_mapping_algorithms
+        }
+
+    return {
+        "common_config": normalized_common,
+        "algorithm_config": normalized_algorithm,
+        "mapping_config": resolved_mapping,
+    }
+
+
+def resolve_hom_mapping_config_groups(
+    *,
+    algorithms,
+    common_config=None,
+    algorithm_config=None,
+    mapping_config=None,
+    defaults=None,
+    extra_mapping_config_keys=(),
+):
+    """Resolve canonical GaugeMap settings for full GaugeMap benchmark families."""
+
+    return resolve_method_owned_mapping_config_groups(
+        algorithms=algorithms,
+        common_config=common_config,
+        algorithm_config=algorithm_config,
+        mapping_config=mapping_config,
+        defaults=defaults,
+        allowed_mapping_keys=HOM_MAPPING_CONFIG_KEYS | frozenset(extra_mapping_config_keys or ()),
+    )
 
 
 def _reject_config_keys(config, *, keys, context, message):
@@ -58,25 +231,23 @@ def normalize_outer_common_config(outer_common, *, context="outer_common"):
     _reject_config_keys(
         config,
         keys=(
-            "learning_rate",
             "lr_decay",
             "stepsize_rule",
             "outer_learning_rate",
-            "outer_lr_decay",
-            "outer_stepsize_rule",
         ),
         context=context,
         message=(
-            "Set shared primal step controls in common_config. "
-            "Use algorithm_config with learning_rate, lr_decay, or stepsize_rule for per-algorithm overrides."
+            "Use learning_rate, outer_lr_decay, outer_stepsize_rule, and min_lr for the ALM outer loop. "
+            "Use algorithm_config with those same canonical keys for per-algorithm overrides."
         ),
     )
     return config
 
 
 ALM_ITERATIVE_ALGORITHMS = ("Penalty", "Prox-Penalty", "ALM", "Prox-ALM", "Hom-ALM", "Prox-Hom-ALM")
+ALM_LINEARIZED_ALGORITHMS = ("Linearized-ALM",)
 ALM_CVXPY_ALGORITHMS = ("Penalty-EQ", "Prox-Penalty-EQ", "ALM-EQ", "Prox-ALM-EQ")
-ALM_FAMILY_ALGORITHMS = (*ALM_ITERATIVE_ALGORITHMS, *ALM_CVXPY_ALGORITHMS)
+ALM_FAMILY_ALGORITHMS = (*ALM_ITERATIVE_ALGORITHMS, *ALM_LINEARIZED_ALGORITHMS, *ALM_CVXPY_ALGORITHMS)
 ALM_CVXPY_CONFIG_KEYS = {
     "max_running_time",
     "outer_iterations",
@@ -111,28 +282,72 @@ ALM_CVXPY_ONLY_CONFIG_KEYS = {
     "solver_verbose",
 }
 
-# These public aliases describe first-order step schedules.  They are useful
-# in a shared algorithm-config payload, but exact CVXPY subproblems do not
-# perform a primal gradient update.  Drop only these known no-op aliases after
-# public-key normalization; all other unsupported explicit keys still fail.
-ALM_CVXPY_IGNORED_PUBLIC_SCHEDULE_KEYS = {
-    "outer_lr_decay",
-    "outer_stepsize_rule",
+# ``Linearized-ALM`` has one proximal primal update by construction.  These
+# keys configure the existing multi-step ALM inner solver and would otherwise
+# look accepted while having no effect.
+LINEARIZED_ALM_INNER_CONFIG_KEYS = {
+    "inner_iterations",
+    "inner_learning_rate",
+    "inner_lr_decay",
+    "inner_min_lr",
+    "inner_stepsize_rule",
+    "inner_solver",
+    "inner_stopping_rule",
+    "inner_iterations_min",
+    "inner_iterations_max",
+    "inner_tol_factor",
+    "inner_tol_min",
+    "inner_proximal_update_iterations",
+    "inner_proximal_coef",
+    "inner_proximal_space",
+    "inner_restart",
+}
+LINEARIZED_ALM_UNSUPPORTED_CONFIG_KEYS = {
+    *LINEARIZED_ALM_INNER_CONFIG_KEYS,
+    "acceleration_method",
+    "acceleration_space",
+    "momentum",
+    "opt",
+    "proximal_coef",
+    "proximal_space",
+    "lagrangian_gradient",
+    "check_first_order_lagrangian_gap",
+    "first_order_lagrangian_gap_threshold",
+}
+LINEARIZED_ALM_OUTER_CONFIG_KEYS = {
+    "outer_iterations",
+    "max_running_time",
+    "convergence_threshold",
+    "dual_learning_rate",
+    "penalty_coef",
+    "penalty_growth",
+    "max_penalty",
+    "max_dual",
+    "use_lagrangian",
+    "use_penalty",
+    "use_proximal",
+    "return_best_violation",
 }
 
 
 def _outer_common_for_alm_algorithm(algorithm_name, outer_common):
     """Route shared outer controls to the ALM variants that support them.
 
-    ``outer_common`` deliberately covers the union of iterative and exact
-    equality-baseline controls.  Gradient-inner-loop controls such as
-    ``first_order_lagrangian_gap_threshold`` therefore remain available to
-    iterative methods but must not leak into the CVXPY-backed ``*-EQ``
-    variants.  Direct per-algorithm overrides are validated separately by
-    :func:`normalize_alm_algorithm_config`; its only intentional no-op filter
-    is the documented public schedule aliases for exact baselines.
+    ``outer_common`` deliberately covers the union of method-family controls.
+    Gradient-inner-loop controls such as
+    ``first_order_lagrangian_gap_threshold`` remain available to iterative
+    methods but must not leak into the CVXPY-backed ``*-EQ`` or one-step
+    ``Linearized-ALM`` variants.  Direct per-algorithm overrides are validated
+    separately by :func:`normalize_alm_algorithm_config`; only shared controls
+    that are inapplicable to a method are filtered here.
     """
 
+    if algorithm_name in ALM_LINEARIZED_ALGORITHMS:
+        return {
+            key: copy.deepcopy(value)
+            for key, value in outer_common.items()
+            if key in LINEARIZED_ALM_OUTER_CONFIG_KEYS
+        }
     if algorithm_name in ALM_ITERATIVE_ALGORITHMS:
         return {
             key: copy.deepcopy(value)
@@ -152,14 +367,10 @@ def _normalize_alm_public_algorithm_config(config, *, context):
     normalized = copy.deepcopy(config)
     _reject_config_keys(
         normalized,
-        keys=("outer_learning_rate", "outer_lr_decay", "outer_stepsize_rule"),
+        keys=("outer_learning_rate", "lr_decay", "stepsize_rule"),
         context=context,
-        message="Use learning_rate, lr_decay, and stepsize_rule; ALM builders map them to outer-loop fields.",
+        message="Use learning_rate, outer_lr_decay, and outer_stepsize_rule for ALM outer-loop overrides.",
     )
-    if "lr_decay" in normalized:
-        normalized["outer_lr_decay"] = normalized.pop("lr_decay")
-    if "stepsize_rule" in normalized:
-        normalized["outer_stepsize_rule"] = normalized.pop("stepsize_rule")
     return normalized
 
 
@@ -182,14 +393,28 @@ def normalize_alm_algorithm_config(algorithm_name, config, *, outer_config_norma
                     "These controls apply only to the CVXPY-backed *-EQ baselines."
                 )
         return normalized
+    if algorithm_name in ALM_LINEARIZED_ALGORITHMS:
+        normalized = normalized_outer or _normalize_alm_public_algorithm_config(
+            config,
+            context=f"{algorithm_name} config",
+        )
+        if not outer_config_normalized:
+            unsupported = sorted(
+                set(normalized).intersection(ALM_CVXPY_ONLY_CONFIG_KEYS | LINEARIZED_ALM_UNSUPPORTED_CONFIG_KEYS)
+            )
+            if unsupported:
+                raise ValueError(
+                    f"Unsupported {algorithm_name} config keys: {unsupported}. "
+                    "Linearized-ALM takes exactly one proximal primal step and does not use the "
+                    "CVXPY-only or inner-solver controls."
+                )
+        return normalized
     if algorithm_name in ALM_CVXPY_ALGORITHMS:
         normalized = normalized_outer or _normalize_alm_public_algorithm_config(
             config,
             context=f"{algorithm_name} config",
         )
-        unknown_keys = sorted(
-            set(normalized) - ALM_CVXPY_CONFIG_KEYS - ALM_CVXPY_IGNORED_PUBLIC_SCHEDULE_KEYS
-        )
+        unknown_keys = sorted(set(normalized) - ALM_CVXPY_CONFIG_KEYS)
         if unknown_keys:
             raise ValueError(f"Unsupported {algorithm_name} config keys: {unknown_keys}")
         return {
@@ -337,6 +562,12 @@ def apply_config_groups(
                         for name, setting in common_config.items()
                         if name in ALM_CVXPY_CONFIG_KEYS
                     }
+                elif key in ALM_LINEARIZED_ALGORITHMS:
+                    shared = {
+                        name: setting
+                        for name, setting in common_config.items()
+                        if name not in LINEARIZED_ALM_UNSUPPORTED_CONFIG_KEYS
+                    }
                 params[key] = merged(value, normalize_alm_algorithm_config(key, shared))
     if "prob" in params:
         params["prob"] = merged(params["prob"], problem_config)
@@ -364,15 +595,11 @@ def normalize_single_common_config(
         payload,
         keys=("outer_learning_rate", "outer_lr_decay", "outer_stepsize_rule"),
         context="common_config",
-        message="Use learning_rate, lr_decay, and stepsize_rule; ALM builders map them to outer-loop fields.",
+        message=(
+            "common_config owns first-order schedules only. "
+            "Set ALM outer controls in outer_common and inner controls in inner_solver_common."
+        ),
     )
-    if "lr_decay" in payload:
-        payload["outer_lr_decay"] = payload["lr_decay"]
-        payload.setdefault("inner_lr_decay", payload["lr_decay"])
-    if "min_lr" in payload:
-        payload.setdefault("inner_min_lr", payload["min_lr"])
-    if "stepsize_rule" in payload:
-        payload["outer_stepsize_rule"] = payload["stepsize_rule"]
     return payload
 
 
@@ -455,25 +682,29 @@ def normalize_algorithm_config_group(
 
 def normalize_solver_run_config(
     *,
-    solver_name="ipopt",
-    solver_options=None,
+    solver="ipopt",
+    options=None,
     solver_config=None,
 ):
     normalized = {
-        "solver_name": solver_name,
-        "solver_options": dict(solver_options or {}),
+        "solver": str(solver),
+        "options": dict(options or {}),
     }
     if solver_config:
         translated = dict(solver_config)
-        _reject_config_keys(
-            translated,
-            keys=("name", "options"),
-            context="solver_config",
-            message="Use solver_name and solver_options.",
-        )
+        unknown = sorted(set(translated) - {"solver", "options"})
+        if unknown:
+            if set(unknown).intersection({"solve_type", "x_init"}):
+                raise ValueError(
+                    "solver_config may set only solver and options; solve_type and x_init "
+                    "are owned by the calling solver method."
+                )
+            raise ValueError(
+                f"Unsupported solver_config keys: {unknown}. Use solver and options."
+            )
         normalized = merged(normalized, translated)
-    normalized["solver_name"] = str(normalized.get("solver_name", solver_name))
-    normalized["solver_options"] = dict(normalized.get("solver_options") or {})
+    normalized["solver"] = str(normalized.get("solver", solver))
+    normalized["options"] = dict(normalized.get("options") or {})
     return normalized
 
 
@@ -485,14 +716,16 @@ def normalize_jcc_problem_config(
     seed,
     problem_config=None,
 ):
-    supported_keys = {
+    loader_keys = {
+        "pglib_case_name",
+        "pglib_data_dir",
+        "download_if_missing",
+    }
+    top_level_keys = {
         "n_scenarios",
         "epsilon",
         "demand_std",
         "seed",
-        "pglib_case_name",
-        "pglib_data_dir",
-        "download_if_missing",
     }
     problem_cfg = {
         "n_scenarios": int(n_scenarios),
@@ -507,7 +740,13 @@ def normalize_jcc_problem_config(
     }
     if problem_config:
         overrides = dict(problem_config)
-        unknown = sorted(set(overrides) - supported_keys)
+        duplicated = sorted(set(overrides).intersection(top_level_keys))
+        if duplicated:
+            raise ValueError(
+                "JCC problem parameters have one owner: set "
+                f"{duplicated} at the experiment top level, not in problem_config."
+            )
+        unknown = sorted(set(overrides) - loader_keys)
         if unknown:
             raise ValueError(f"Unsupported JCC problem_config keys: {unknown}")
         problem_cfg.update(overrides)
@@ -550,6 +789,7 @@ __all__ = [
     "ALM_CVXPY_ALGORITHMS",
     "ALM_FAMILY_ALGORITHMS",
     "ALM_ITERATIVE_ALGORITHMS",
+    "ALM_LINEARIZED_ALGORITHMS",
     "align_outer_iterations_with_max_iterations",
     "apply_alm_common_configs",
     "apply_config_groups",
@@ -573,4 +813,6 @@ __all__ = [
     "require_explicit_config",
     "reject_algorithm_iteration_budget_keys",
     "reject_iteration_budget_keys",
+    "resolve_hom_mapping_config_groups",
+    "resolve_method_owned_mapping_config_groups",
 ]

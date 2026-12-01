@@ -7,8 +7,11 @@ import copy
 import numpy as np
 import torch
 
-from homopt.problems.base import ParametricProblemBase, ProblemInstanceBatch
-from homopt.utils import resolve_torch_dtype
+from homopt.problems.base import (
+    BoundProblemBase,
+    ParametricProblemBase,
+    TensorRuntimeMixin,
+)
 
 EPSILON = 1e-6
 
@@ -36,12 +39,17 @@ def _vector_config(value, dim, *, default):
     return array.astype(np.float32)
 
 
-def _evaluate_chance_metrics(problem, x_input, y_value):
-    x_tensor = _as_tensor(x_input, device=getattr(problem, "device", None)).view(1, -1)
-    y_tensor = _as_tensor(y_value, device=x_tensor.device).view(1, -1)
-    feasibility = problem.compute_scenario_feasibility(x_tensor, y_tensor)
+def _evaluate_chance_metrics(problem, y_value):
+    """Evaluate a bound JCC-linear instance using its fixed x-space API."""
+
+    y_tensor = _as_tensor(
+        y_value,
+        device=getattr(problem, "device", None),
+        dtype=getattr(problem, "dtype", torch.float32),
+    ).view(1, -1)
+    feasibility = problem.compute_scenario_feasibility(y_tensor)
     feasibility_rate = float(feasibility.mean().item())
-    residual = problem.constraint_residual_xy(x_tensor, y_tensor, clip=True)
+    residual = problem.constraint_x(y_tensor, clip=True)
     max_violation = float(residual.max().item())
     return {
         "feasibility_rate": feasibility_rate,
@@ -52,10 +60,241 @@ def _evaluate_chance_metrics(problem, x_input, y_value):
     }
 
 
-class JCCLinearProblem(ParametricProblemBase):
+def _coerce_jcc_input_batch(input_batch, *, n_input_dim, dtype, device, batch_size=None):
+    input_tensor = _as_tensor(input_batch, device=device, dtype=dtype)
+    if input_tensor.ndim == 1:
+        input_tensor = input_tensor.view(1, -1)
+    if input_tensor.ndim != 2 or input_tensor.shape[1] != n_input_dim:
+        raise ValueError(
+            f"Expected input batch shape (*, {n_input_dim}), got {tuple(input_tensor.shape)}"
+        )
+    if batch_size is None or input_tensor.shape[0] == batch_size:
+        return input_tensor
+    if input_tensor.shape[0] == 1:
+        return input_tensor.expand(batch_size, -1)
+    raise ValueError(
+        f"Input batch size {input_tensor.shape[0]} does not match decision batch size {batch_size}."
+    )
+
+
+def _deterministic_residual(y, *, G, h, L, U, n_ineq):
+    pieces = []
+    if n_ineq > 0:
+        pieces.append(torch.matmul(y, G.T) - h.view(1, -1))
+    pieces.append(L.view(1, -1) - y)
+    pieces.append(y - U.view(1, -1))
+    return torch.cat(pieces, dim=1)
+
+
+def _scenario_k_residual(input_batch, y, *, W, A, scenario_idx, clip=True):
+    residual = input_batch + W[scenario_idx].view(1, -1) - torch.matmul(y, A.T)
+    return torch.clamp(residual, min=0.0) if clip else residual
+
+
+def _scenario_feasibility(input_batch, y, *, W, A, n_scenarios):
+    scenario_feasible = torch.zeros(
+        (y.shape[0], n_scenarios), dtype=y.dtype, device=y.device
+    )
+    for scenario_idx in range(n_scenarios):
+        residual = _scenario_k_residual(
+            input_batch,
+            y,
+            W=W,
+            A=A,
+            scenario_idx=scenario_idx,
+            clip=True,
+        )
+        scenario_feasible[:, scenario_idx] = (
+            residual.max(dim=1)[0] <= EPSILON
+        ).to(dtype=y.dtype)
+    return scenario_feasible
+
+
+def _constraint_residual(
+    input_batch,
+    y,
+    *,
+    G,
+    h,
+    L,
+    U,
+    W,
+    A,
+    n_ineq,
+    n_scenarios,
+    epsilon,
+    clip=True,
+):
+    deterministic = _deterministic_residual(y, G=G, h=h, L=L, U=U, n_ineq=n_ineq)
+    feasibility = _scenario_feasibility(
+        input_batch,
+        y,
+        W=W,
+        A=A,
+        n_scenarios=n_scenarios,
+    )
+    feasibility_rate = feasibility.mean(dim=1, keepdim=True)
+    chance_violation = (1.0 - float(epsilon)) - feasibility_rate
+    residual = torch.cat([deterministic, chance_violation], dim=1)
+    return torch.clamp(residual, min=0.0) if clip else residual
+
+
+_BOUND_TENSOR_ATTRIBUTES = (
+    "p",
+    "A",
+    "W",
+    "G",
+    "h",
+    "input_L",
+    "input_U",
+    "L",
+    "U",
+    "fixed_x0",
+    "fixed_L",
+    "fixed_U",
+    "fixed_input0",
+    "Q",
+)
+
+_BOUND_NUMPY_ATTRIBUTES = (
+    "p_np",
+    "A_np",
+    "W_np",
+    "G_np",
+    "h_np",
+    "input_L_np",
+    "input_U_np",
+    "L_np",
+    "U_np",
+    "Q_np",
+)
+
+
+class BoundJCCLinearProblem(BoundProblemBase, TensorRuntimeMixin):
+    """Fixed x-space view of one sampled :class:`JCCLinearProblem` instance.
+
+    The object intentionally does not implement the parametric ``(input, y)``
+    protocol.  It snapshots family data plus one concrete input so exact and
+    fixed-optimizer routes cannot accidentally consume an unbound family.
+    """
+
+    name = "BoundJCCLinearProblem"
+
+    def __init__(
+        self,
+        family,
+        input_data,
+        *,
+        objective_data=None,
+        instance_id=None,
+    ):
+        super().__init__(source_family=type(family).__name__, instance_id=instance_id)
+        self.config = copy.deepcopy(family.config)
+        self.family_name = str(getattr(family, "name", type(family).__name__))
+        self.objective_data = objective_data
+        self.nvar = int(family.nvar)
+        self.n_input_dim = int(family.n_input_dim)
+        self.n_ineq = int(family.n_ineq)
+        self.n_scenarios = int(family.n_scenarios)
+        self.epsilon = float(family.epsilon)
+        self.n_constraints = int(family.n_constraints)
+        self.has_eq = bool(getattr(family, "has_eq", False))
+        if hasattr(family, "n_eq"):
+            self.n_eq = int(family.n_eq)
+        self.device = torch.device(family.device)
+        self.dtype = family.dtype
+
+        for attr_name in _BOUND_TENSOR_ATTRIBUTES:
+            if hasattr(family, attr_name):
+                value = getattr(family, attr_name)
+                setattr(self, attr_name, value.detach().clone())
+        for attr_name in _BOUND_NUMPY_ATTRIBUTES:
+            if hasattr(family, attr_name):
+                setattr(self, attr_name, np.array(getattr(family, attr_name), copy=True))
+
+        current_input = _coerce_jcc_input_batch(
+            input_data,
+            n_input_dim=self.n_input_dim,
+            dtype=self.dtype,
+            device=self.device,
+            batch_size=None,
+        )
+        if current_input.shape[0] != 1:
+            raise ValueError(
+                "A bound JCC linear problem requires exactly one instance input; "
+                f"got batch size {current_input.shape[0]}."
+            )
+        self.current_input = current_input.view(-1).detach().clone()
+
+    def __str__(self):
+        return (
+            f"{type(self).__name__}-{self.nvar}-{self.n_ineq}-{self.n_input_dim}-"
+            f"{self.n_scenarios}-instance-{self.instance_id}"
+        )
+
+    def objective_x(self, y):
+        return torch.matmul(y, self.p.view(-1, 1))
+
+    def _deterministic_residual(self, y):
+        return _deterministic_residual(
+            y,
+            G=self.G,
+            h=self.h,
+            L=self.L,
+            U=self.U,
+            n_ineq=self.n_ineq,
+        )
+
+    def compute_scenario_k_residual(self, y, scenario_idx, clip=True):
+        input_batch = self.current_input.view(1, -1).expand(y.shape[0], -1)
+        return _scenario_k_residual(
+            input_batch,
+            y,
+            W=self.W,
+            A=self.A,
+            scenario_idx=scenario_idx,
+            clip=clip,
+        )
+
+    def compute_scenario_feasibility(self, y):
+        input_batch = self.current_input.view(1, -1).expand(y.shape[0], -1)
+        return _scenario_feasibility(
+            input_batch,
+            y,
+            W=self.W,
+            A=self.A,
+            n_scenarios=self.n_scenarios,
+        )
+
+    def constraint_x(self, y, clip=True):
+        input_batch = self.current_input.view(1, -1).expand(y.shape[0], -1)
+        return _constraint_residual(
+            input_batch,
+            y,
+            G=self.G,
+            h=self.h,
+            L=self.L,
+            U=self.U,
+            W=self.W,
+            A=self.A,
+            n_ineq=self.n_ineq,
+            n_scenarios=self.n_scenarios,
+            epsilon=self.epsilon,
+            clip=clip,
+        )
+
+
+class BoundJCCIMProblem(BoundJCCLinearProblem):
+    """Fixed x-space view of one sampled :class:`JCCIMProblem` instance."""
+
+    name = "BoundJCCIMProblem"
+
+
+class JCCLinearProblem(TensorRuntimeMixin, ParametricProblemBase):
     """Parametric chance-constrained linear family with synthetic sampled instances."""
 
     name = "JCCLinearProblem"
+    bound_problem_cls = BoundJCCLinearProblem
 
     def __init__(self, config=None):
         self.config = {
@@ -75,7 +314,6 @@ class JCCLinearProblem(ParametricProblemBase):
         }
         self.config.update(dict(config or {}))
         self._build_family()
-        self.current_input = self.fixed_input0.clone()
         self.is_parametric = True
 
     def _build_family(self):
@@ -142,52 +380,6 @@ class JCCLinearProblem(ParametricProblemBase):
             f"{self.n_scenarios}"
         )
 
-    def to_device(self, device):
-        device = torch.device(device)
-        for attr_name in (
-            "p",
-            "A",
-            "W",
-            "G",
-            "h",
-            "input_L",
-            "input_U",
-            "L",
-            "U",
-            "fixed_x0",
-            "fixed_L",
-            "fixed_U",
-            "fixed_input0",
-            "current_input",
-        ):
-            if hasattr(self, attr_name):
-                setattr(self, attr_name, getattr(self, attr_name).to(device=device))
-        self.device = device
-        return self
-
-    def to_dtype(self, dtype):
-        dtype = resolve_torch_dtype(dtype, default=torch.float32)
-        for attr_name in (
-            "p",
-            "A",
-            "W",
-            "G",
-            "h",
-            "input_L",
-            "input_U",
-            "L",
-            "U",
-            "fixed_x0",
-            "fixed_L",
-            "fixed_U",
-            "fixed_input0",
-            "current_input",
-        ):
-            if hasattr(self, attr_name):
-                setattr(self, attr_name, getattr(self, attr_name).to(dtype=dtype))
-        self.dtype = dtype
-        return self
-
     def sample_instances(self, n_samples, seed=2025, **kwargs):
         del kwargs
         generator = torch.Generator(device="cpu")
@@ -196,77 +388,83 @@ class JCCLinearProblem(ParametricProblemBase):
         samples = self.input_L.cpu() + u * (self.input_U.cpu() - self.input_L.cpu())
         return samples.to(device=self.device, dtype=self.dtype)
 
-    def sample_instance_batch(self, n_instances=1, seed=2025, **kwargs):
-        samples = self.sample_instances(n_instances, seed=seed, **kwargs)
-        return ProblemInstanceBatch(
-            family=type(self).__name__,
-            inputs=samples,
-            objectives=None,
-            n_instances=int(samples.shape[0]),
-            metadata={
-                "seed": int(seed),
-                "n_scenarios": int(self.n_scenarios),
-                "n_input_dim": int(self.n_input_dim),
-            },
+    def instance_batch_metadata(self, *, n_instances, seed):
+        del n_instances, seed
+        return {
+            "n_scenarios": int(self.n_scenarios),
+            "n_input_dim": int(self.n_input_dim),
+        }
+
+    def _build_bound_instance(self, input_data, objective_data=None, *, instance_id=None):
+        """Bind one sampled input to an explicit fixed x-space problem."""
+
+        return self.bound_problem_cls(
+            self,
+            input_data,
+            objective_data=objective_data,
+            instance_id=instance_id,
         )
 
-    def build_instance(self, input_data, objective_data=None):
-        del objective_data
-        bound = copy.copy(self)
-        bound.current_input = self._coerce_input_batch(input_data, device=self.device, batch_size=None).view(-1)
-        return bound
-
     def _coerce_input_batch(self, input_batch, device, batch_size=None):
-        x = _as_tensor(input_batch, device=device, dtype=self.dtype)
-        if x.ndim == 1:
-            x = x.view(1, -1)
-        if x.ndim != 2 or x.shape[1] != self.n_input_dim:
-            raise ValueError(f"Expected input batch shape (*, {self.n_input_dim}), got {tuple(x.shape)}")
-        if batch_size is None or x.shape[0] == batch_size:
-            return x
-        if x.shape[0] == 1:
-            return x.expand(batch_size, -1)
-        raise ValueError(f"Input batch size {x.shape[0]} does not match decision batch size {batch_size}.")
+        return _coerce_jcc_input_batch(
+            input_batch,
+            n_input_dim=self.n_input_dim,
+            dtype=self.dtype,
+            device=device,
+            batch_size=batch_size,
+        )
 
-    def objective_x(self, y):
+    def objective_xy(self, input_params, y, objective_batch=None):
+        del input_params, objective_batch
         return torch.matmul(y, self.p.view(-1, 1))
 
-    def objective_xy(self, input_params, y):
-        del input_params
-        return self.objective_x(y)
-
     def _deterministic_residual(self, y):
-        pieces = []
-        if self.n_ineq > 0:
-            pieces.append(torch.matmul(y, self.G.T) - self.h.view(1, -1))
-        pieces.append(self.L.view(1, -1) - y)
-        pieces.append(y - self.U.view(1, -1))
-        return torch.cat(pieces, dim=1)
+        return _deterministic_residual(
+            y,
+            G=self.G,
+            h=self.h,
+            L=self.L,
+            U=self.U,
+            n_ineq=self.n_ineq,
+        )
 
     def compute_scenario_k_residual(self, input_params, y, scenario_idx, clip=True):
         input_batch = self._coerce_input_batch(input_params, y.device, batch_size=y.shape[0])
-        residual = input_batch + self.W[scenario_idx].view(1, -1) - torch.matmul(y, self.A.T)
-        return torch.clamp(residual, min=0.0) if clip else residual
+        return _scenario_k_residual(
+            input_batch,
+            y,
+            W=self.W,
+            A=self.A,
+            scenario_idx=scenario_idx,
+            clip=clip,
+        )
 
     def compute_scenario_feasibility(self, input_params, y):
         input_batch = self._coerce_input_batch(input_params, y.device, batch_size=y.shape[0])
-        scenario_feasible = torch.zeros((y.shape[0], self.n_scenarios), dtype=y.dtype, device=y.device)
-        for scenario_idx in range(self.n_scenarios):
-            residual = self.compute_scenario_k_residual(input_batch, y, scenario_idx, clip=True)
-            scenario_feasible[:, scenario_idx] = (residual.max(dim=1)[0] <= EPSILON).to(dtype=y.dtype)
-        return scenario_feasible
-
-    def constraint_x(self, y, clip=True):
-        return self.constraint_residual_xy(self.current_input.view(1, -1), y, clip=clip)
+        return _scenario_feasibility(
+            input_batch,
+            y,
+            W=self.W,
+            A=self.A,
+            n_scenarios=self.n_scenarios,
+        )
 
     def constraint_residual_xy(self, input_params, y, clip=True):
         input_batch = self._coerce_input_batch(input_params, y.device, batch_size=y.shape[0])
-        deterministic = self._deterministic_residual(y)
-        feasibility = self.compute_scenario_feasibility(input_batch, y)
-        feasibility_rate = feasibility.mean(dim=1, keepdim=True)
-        chance_violation = (1.0 - float(self.epsilon)) - feasibility_rate
-        residual = torch.cat([deterministic, chance_violation], dim=1)
-        return torch.clamp(residual, min=0.0) if clip else residual
+        return _constraint_residual(
+            input_batch,
+            y,
+            G=self.G,
+            h=self.h,
+            L=self.L,
+            U=self.U,
+            W=self.W,
+            A=self.A,
+            n_ineq=self.n_ineq,
+            n_scenarios=self.n_scenarios,
+            epsilon=self.epsilon,
+            clip=clip,
+        )
 
 
 class JCCIMProblem(JCCLinearProblem):
@@ -286,6 +484,7 @@ class JCCIMProblem(JCCLinearProblem):
     """
 
     name = "JCCIMProblem"
+    bound_problem_cls = BoundJCCIMProblem
 
     def __init__(self, config=None):
         translated = dict(config or {})
@@ -359,7 +558,6 @@ class JCCIMProblem(JCCLinearProblem):
         self.fixed_L = self.L.clone()
         self.fixed_U = self.U.clone()
         self.fixed_input0 = 0.5 * (self.input_L + self.input_U)
-        self.current_input = self.fixed_input0.clone()
         self.device = torch.device("cpu")
         self.dtype = torch.float32
 
@@ -371,6 +569,8 @@ class JCCIMProblem(JCCLinearProblem):
 
 
 __all__ = [
+    "BoundJCCIMProblem",
+    "BoundJCCLinearProblem",
     "JCCIMProblem",
     "JCCLinearProblem",
 ]

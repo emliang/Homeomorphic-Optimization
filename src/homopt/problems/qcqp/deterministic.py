@@ -2,39 +2,37 @@
 
 import torch
 
-from homopt.problems.base import TensorRuntimeMixin
+from homopt.problems.base import BaseProblem, TensorRuntimeMixin
+from homopt.problems.calculus import (
+    autograd_penalty_gradient,
+    transformed_objective,
+    transformed_objective_gradient,
+)
+from homopt.utils import resolve_torch_dtype
 
-torch.set_default_dtype(torch.float32)
 
+class QCOpt(BaseProblem, TensorRuntimeMixin):
+    def __init__(self, config, *, device=None, dtype=None) -> None:
+        self.device = torch.device("cpu" if device is None else device)
+        self.dtype = resolve_torch_dtype(dtype, default=torch.float32)
 
-class QCOpt(TensorRuntimeMixin):
-    def __init__(self, config) -> None:
-        self.prob_para = [
-            config['Q'],
-            config['p'],
-            config['A'],
-            config['b'],
-            config['Qq'],
-            config['pq'],
-            config['bq'],
-            config['L'],
-            config['U'],
-            config.get('R', 100)
-        ]
+        def _tensor(value):
+            return torch.as_tensor(value, device=self.device, dtype=self.dtype)
 
-        self.Q = torch.as_tensor(config['Q'], dtype=torch.float32)
-        self.p = torch.as_tensor(config['p'], dtype=torch.float32)
+        self.Q = _tensor(config['Q'])
+        self.p = _tensor(config['p'])
 
-        self.U = torch.as_tensor(config['U'], dtype=torch.float32)
-        self.L = torch.as_tensor(config['L'], dtype=torch.float32)
+        self.U = _tensor(config['U'])
+        self.L = _tensor(config['L'])
         # Linear constraints
-        self.A = torch.as_tensor(config['A'], dtype=torch.float32) if config['A'] is not None else None # m * n
-        self.b = torch.as_tensor(config['b'], dtype=torch.float32) if config['b'] is not None else None # m * 1
+        self.A = _tensor(config['A']) if config['A'] is not None else None # m * n
+        self.b = _tensor(config['b']) if config['b'] is not None else None # m * 1
         # quadratic constraints
-        self.Qq = torch.as_tensor(config['Qq'], dtype=torch.float32) if config['Qq'] is not None else None # m * n * n
-        self.pq = torch.as_tensor(config['pq'], dtype=torch.float32) if config['pq'] is not None else None # m * n
-        self.bq = torch.as_tensor(config['bq'], dtype=torch.float32) if config['bq'] is not None else None # m * 1
-        self.R = torch.as_tensor(config['R'], dtype=torch.float32) if config['R'] is not None else None # 1 * 1
+        self.Qq = _tensor(config['Qq']) if config['Qq'] is not None else None # m * n * n
+        self.pq = _tensor(config['pq']) if config['pq'] is not None else None # m * n
+        self.bq = _tensor(config['bq']) if config['bq'] is not None else None # m * 1
+        self.R = _tensor(config.get('R', 100)) if config.get('R', 100) is not None else None # 1 * 1
+        self._refresh_solver_parameters()
 
         self.nvar = self.p.shape[0]
         # linear + quadratic + l/u
@@ -44,8 +42,42 @@ class QCOpt(TensorRuntimeMixin):
         self.ineq_cons = range(self.ncon)
         self.eq_cons = None
 
+    def _refresh_solver_parameters(self):
+        """Keep the exact-solver payload on CPU without losing numeric precision."""
+
+        def _numpy(value):
+            if value is None:
+                return None
+            return value.detach().cpu().numpy()
+
+        self.prob_para = [
+            _numpy(self.Q),
+            _numpy(self.p),
+            _numpy(self.A),
+            _numpy(self.b),
+            _numpy(self.Qq),
+            _numpy(self.pq),
+            _numpy(self.bq),
+            _numpy(self.L),
+            _numpy(self.U),
+            _numpy(self.R),
+        ]
+
+    def to_dtype(self, dtype):
+        super().to_dtype(dtype)
+        self._refresh_solver_parameters()
+        return self
+
     def __str__(self):
         return 'NonConvex_QC_Opt'
+
+    def instance_identity_payload(self):
+        return {
+            "Q": self.Q, "p": self.p,
+            "A": self.A, "b": self.b,
+            "Qq": self.Qq, "pq": self.pq, "bq": self.bq,
+            "L": self.L, "U": self.U, "R": self.R,
+        }
 
     def ineq_resid(self, input, x, clip=True):
         """Compute inequality residual"""
@@ -132,10 +164,7 @@ class QCOpt(TensorRuntimeMixin):
             return resids
 
     def gradient_penalty_x(self, x):
-        x_detached = x.detach().requires_grad_(True)
-        violation = 0.5 * (self.constraint_x(x_detached, clip=True) * self.constraint_x(x_detached, clip=True)).sum(-1)
-        grad = torch.autograd.grad(violation, x_detached, create_graph=False)[0]
-        return grad
+        return autograd_penalty_gradient(self, x)
 
     def _constraint_jacobian_x(self, x):
         batch_size, nvar = x.shape
@@ -223,8 +252,7 @@ class QCOpt(TensorRuntimeMixin):
         return grad
 
     def objective_z(self, z, hom_map=None, hom_map_method="autograd"):
-        x = hom_map.forward(z, method=hom_map_method)
-        return self.objective_x(x)
+        return transformed_objective(self, z, hom_map, hom_map_method)
 
     def gradient_objective_z(self, z, hom_map=None, method="autograd", hom_map_method="autograd", x=None, hom_state=None):
         """Compute gradient of objective function with respect to z using chain rule
@@ -234,18 +262,14 @@ class QCOpt(TensorRuntimeMixin):
         Returns:
             gradient (1 x n)
         """
-        if method == 'autograd':
-            z_detached = z.detach().requires_grad_(True)
-            obj = self.objective_z(z_detached, hom_map, hom_map_method=hom_map_method)
-            grad_z = torch.autograd.grad(obj, z_detached, create_graph=False)[0]
-        elif method == 'explicit':
-            if hom_map is None:
-                raise ValueError("hom_map is required for explicit QCOpt z-space objective gradient.")
-            if x is None:
-                x, hom_state = hom_map.forward(z, method=hom_map_method, return_state=True)
-            grad_z = hom_map.vjp(z, self.gradient_objective_x(x), method=hom_map_method, state=hom_state)
-        else:
-            raise ValueError(f"Unsupported QCOpt z-objective gradient method: {method}")
-        return grad_z
+        return transformed_objective_gradient(
+            self,
+            z,
+            hom_map,
+            method=method,
+            hom_map_method=hom_map_method,
+            x=x,
+            hom_state=hom_state,
+        )
 
 __all__ = ["QCOpt"]

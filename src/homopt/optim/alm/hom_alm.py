@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import torch
-import time
 import numpy as np
 
-from homopt.optim.base import BaseOptimizer
+from homopt.optim.base import FixedOptimizerBase
 from homopt.optim.alm.penalty_loop import run_penalty_outer_loop
 from homopt.optim.core.config import (
     _adaptive_inner_tolerance,
@@ -21,7 +20,6 @@ from homopt.optim.core.config import (
     _resolve_penalty_stepsize_rules,
     _reset_update_backend,
     _should_stop_inner_loop,
-    _supports_keyword,
     _validate_hom_map_gradient,
     _validate_proximal_space,
     _velocity_needs_reset,
@@ -31,38 +29,36 @@ from homopt.optim.core.constraints import (
     _constraint_layout,
     _constraint_residual,
     _constraint_violation_split,
+    _evaluate_fixed_problem_state,
 )
 from homopt.optim.core.penalty import (
+    _build_penalty_outer_learning_rate_callback,
     _clamp_dual_state,
     _dual_update_scale,
     _init_penalty_family_controls,
     _maybe_update_penalty,
     _resolve_penalty_inner_solver_config,
     _update_penalty_inner_learning_rate,
-    _update_penalty_outer_learning_rate,
 )
 from homopt.optim.core.result import (
     OptimizerRunResult,
-    _store_constraint_violation_split_metrics,
-    _store_first_order_lagrangian_gap_metrics,
+    payload_trajectory_metrics,
 )
 from homopt.optim.core.tensors import (
     _as_problem_row,
     _problem_tensor_kwargs,
-    _project_to_ball,
     _randn_problem_row,
 )
+from homopt.optim.core.transforms import HomMapRuntimeMixin
 from homopt.problems import LinearProblem, ProjProblem
+from homopt.utils import supports_keyword, synchronized_perf_counter
 
 
-class HomALMOptimizer(BaseOptimizer):
+class HomALMOptimizer(HomMapRuntimeMixin, FixedOptimizerBase):
     """Implements Homomorphic Augmented Lagrangian Optimization."""
     def __init__(self, problem, params, hom_map=None):
         super().__init__(problem=problem, params=params, hom_map=hom_map)
-        self.problem = problem
         self._init_optimization_params(params)
-        self.hom_map = hom_map
-        self.device = self.problem.device
 
     def _init_optimization_params(self, params):
         """Initialize all optimization-related parameters"""
@@ -119,13 +115,13 @@ class HomALMOptimizer(BaseOptimizer):
         self.hom_map_gradient = _validate_hom_map_gradient(params.get('hom_map_gradient', 'explicit'))
         self.opt = _build_algorithm_update_backend(params, self.acceleration_method)
         self._problem_grad_z = self.problem.gradient_lagrangian_z
-        self._problem_grad_z_supports_method = _supports_keyword(self._problem_grad_z, "method")
-        self._problem_grad_z_supports_x = _supports_keyword(self._problem_grad_z, "x")
-        self._problem_grad_z_supports_hom_state = _supports_keyword(self._problem_grad_z, "hom_state")
-        self._problem_grad_z_supports_outer_cache = _supports_keyword(self._problem_grad_z, "outer_cache")
+        self._problem_grad_z_supports_method = supports_keyword(self._problem_grad_z, "method")
+        self._problem_grad_z_supports_x = supports_keyword(self._problem_grad_z, "x")
+        self._problem_grad_z_supports_hom_state = supports_keyword(self._problem_grad_z, "hom_state")
+        self._problem_grad_z_supports_outer_cache = supports_keyword(self._problem_grad_z, "outer_cache")
         self._hom_forward_fn = self.hom_map.forward
-        self._hom_forward_supports_method = _supports_keyword(self._hom_forward_fn, "method")
-        self._hom_forward_supports_return_state = _supports_keyword(self._hom_forward_fn, "return_state")
+        self._hom_forward_supports_method = supports_keyword(self._hom_forward_fn, "method")
+        self._hom_forward_supports_return_state = supports_keyword(self._hom_forward_fn, "return_state")
         self._eq_constraint_x = getattr(self.problem, "eq_constraint_x", None)
         self._build_explicit_grad_cache = getattr(self.problem, "build_explicit_lagrangian_z_outer_cache", None)
 
@@ -201,20 +197,6 @@ class HomALMOptimizer(BaseOptimizer):
         linear_term = torch.sum(grad * z, dim=-1, keepdim=True)
         return torch.clamp(linear_term + support_term, min=0.0).max().view(1, -1)
 
-    def project_to_ball(self, z):
-        """Project points onto the unit ball."""
-        return _project_to_ball(z, self.hom_map.p_norm)
-
-    def _hom_forward(self, z):
-        if self._hom_forward_supports_method:
-            return self._hom_forward_fn(z, method=self.hom_map_gradient)
-        return self._hom_forward_fn(z)
-
-    def _hom_forward_with_state(self, z):
-        if self._hom_forward_supports_return_state:
-            return self._hom_forward_fn(z, method=self.hom_map_gradient, return_state=True)
-        return self._hom_forward(z), None
-
     def _eq_residual(self, x):
         if self._eq_constraint_x is not None:
             return self._eq_constraint_x(x)
@@ -263,15 +245,13 @@ class HomALMOptimizer(BaseOptimizer):
         prob_dim = self.problem.nvar
         # Initialize starting point
         if initial_point is None:
-            if seed is not None:
-                torch.manual_seed(seed)
-            x = _randn_problem_row(self.problem, prob_dim)
+            x = _randn_problem_row(self.problem, prob_dim, seed=seed)
         else:
             x = _as_problem_row(self.problem, initial_point)
-        init_transform_start = time.perf_counter()
+        init_transform_start = synchronized_perf_counter(self.problem.device)
         z = self.hom_map.inverse(x)
         x, hom_state = self._hom_forward_with_state(z)
-        self.last_initial_transform_time = time.perf_counter() - init_transform_start
+        initial_transform_time = synchronized_perf_counter(self.problem.device) - init_transform_start
 
         dual_state = self.dual_var
         last_trans_time = 0.0
@@ -301,12 +281,12 @@ class HomALMOptimizer(BaseOptimizer):
             x_state = current_state["x"]
             hom_state_state = current_state.get("hom_state")
             if x_state is None or hom_state_state is None:
-                start_time = time.perf_counter() if measure_time else None
+                start_time = synchronized_perf_counter(self.problem.device) if measure_time else None
                 x_state, hom_state_state = self._hom_forward_with_state(current_state["z"])
                 current_state["x"] = x_state
                 current_state["hom_state"] = hom_state_state
                 if measure_time:
-                    last_trans_time = time.perf_counter() - start_time
+                    last_trans_time = synchronized_perf_counter(self.problem.device) - start_time
             elif measure_time:
                 last_trans_time = 0.0
             return x_state, hom_state_state
@@ -329,6 +309,7 @@ class HomALMOptimizer(BaseOptimizer):
                 )
             error = torch.tensor(float("inf"), device=self.problem.device)
             best_violation = torch.tensor(float("inf"), device=self.problem.device)
+            inner_step_count = 0
             z_iter = current_state["z"]
             inner_tolerance = _adaptive_inner_tolerance(
                 self._eq_violation(x_iter),
@@ -422,6 +403,7 @@ class HomALMOptimizer(BaseOptimizer):
                             inner_z_center=inner_z_center,
                             inner_x_center=inner_x_center,
                         )
+                        inner_step_count += 1
                         if _should_stop_inner_loop(
                             error,
                             inner_iter,
@@ -449,6 +431,7 @@ class HomALMOptimizer(BaseOptimizer):
                         hom_state_iter,
                         inner_iter,
                     )
+                    inner_step_count += 1
                     if _should_stop_inner_loop(
                         error,
                         inner_iter,
@@ -462,7 +445,7 @@ class HomALMOptimizer(BaseOptimizer):
                 "z": z_iter,
                 "x": x_iter,
                 "hom_state": hom_state_iter,
-            }, error
+            }, error, inner_step_count
 
         def _evaluate_state(current_state):
             x_state, _ = _ensure_state_cache(current_state, measure_time=True)
@@ -474,6 +457,10 @@ class HomALMOptimizer(BaseOptimizer):
                 "z_trajectory": current_state["z"],
                 **split,
             }
+
+        def _canonical_selection_eval(current_state):
+            x_state, _ = _ensure_state_cache(current_state, measure_time=True)
+            return _evaluate_fixed_problem_state(self.problem, x_state)
 
         def _augment_eval_payload(current_state, dual_state, eval_payload):
             del eval_payload
@@ -511,16 +498,6 @@ class HomALMOptimizer(BaseOptimizer):
             penalty_violation = _maybe_update_penalty(self, penalty_violation, current_penalty_violation)
             return _clamp_dual_state(dual_state, max_dual=self.max_dual)
 
-        def _update_learning_rate(current_lr, recorder, outer_iter):
-            del outer_iter
-            return _update_penalty_outer_learning_rate(
-                current_lr,
-                recorder,
-                stepsize_rule=self.outer_stepsize_rule,
-                lr_decay=self.outer_lr_decay,
-                min_lr=self.min_lr,
-            )
-
         state, dual_state, payload, self.learning_rate, _ = run_penalty_outer_loop(
             initial_state=state,
             initial_eval=initial_eval,
@@ -528,7 +505,7 @@ class HomALMOptimizer(BaseOptimizer):
             run_inner_loop=_run_inner_loop,
             evaluate_state=_evaluate_state,
             update_dual_state=_update_dual_state,
-            update_learning_rate=_update_learning_rate,
+            update_learning_rate=_build_penalty_outer_learning_rate_callback(self),
             should_stop=_should_stop,
             augment_eval_payload=_augment_eval_payload,
             outer_iterations=self.outer_iterations,
@@ -539,6 +516,7 @@ class HomALMOptimizer(BaseOptimizer):
             progress_disable=isinstance(self.problem, (ProjProblem, LinearProblem)),
             track_decisions=self.problem.nvar == 2,
             record_best_decision=self.return_best_violation,
+            selection_eval=_canonical_selection_eval if self.return_best_violation else None,
             extra_track_names=_CONSTRAINT_SPLIT_TRACK_NAMES
             + (("z_trajectory",) if self.problem.nvar == 2 else ())
             + (("first_order_lagrangian_gap",) if self.check_first_order_lagrangian_gap else ()),
@@ -553,18 +531,21 @@ class HomALMOptimizer(BaseOptimizer):
             },
             verbose_interval=self.params.get("verbose_interval", 50),
         )
-        if self.return_best_violation and payload.get("best_decision") is not None:
+        returned_best_point = bool(self.return_best_violation and payload.get("best_decision") is not None)
+        if returned_best_point:
             x = payload["best_decision"].to(self.problem.device)
         else:
             x = state["x"].to(self.problem.device)
-        self.last_final_transform_time = float(last_trans_time)
-        self.last_z_trajectory = payload.get("z_trajectory")
         if "outer_iter_time" not in payload:
             raise KeyError("Penalty/Hom-ALM payload must include explicit outer_iter_time.")
-        self.last_outer_iter_time = payload["outer_iter_time"]
-        self.last_inner_iter_time = payload.get("inner_iter_time", [])
-        _store_first_order_lagrangian_gap_metrics(self, payload)
-        _store_constraint_violation_split_metrics(self, payload)
+        metrics = payload_trajectory_metrics(payload)
+        metrics.update(
+            {
+                "initial_transform_time": float(initial_transform_time),
+                "final_transform_time": float(last_trans_time),
+                "hom_map_gradient": self.hom_map_gradient,
+            }
+        )
         return OptimizerRunResult(
             final_decision=x,
             decision_trajectory=payload["decision_trajectory"],
@@ -573,7 +554,18 @@ class HomALMOptimizer(BaseOptimizer):
             per_iter_time=payload["per_iter_time"],
             last_trans_time=last_trans_time,
             latent_trajectory=payload.get("z_trajectory"),
-            include_transform_time=True,
+            extra_metrics={
+                **metrics,
+                "returned_point_kind": "best_canonical_violation" if returned_best_point else "final",
+                "returned_point_selection_metric": (
+                    "canonical_full_violation_then_objective" if returned_best_point else None
+                ),
+                "returned_point_iteration": (
+                    int(payload["best_iteration"])
+                    if returned_best_point
+                    else int(len(payload["objective_traj"]) - 1)
+                ),
+            },
         )
 
 

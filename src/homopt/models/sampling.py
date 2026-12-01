@@ -23,13 +23,15 @@ def _load_skopt_sampler():
     return Space, Hammersly
 
 
-def _unit_box_samples(n_samples, n_dim, low=0.0, high=1.0):
+def _unit_box_samples(n_samples, n_dim, low=0.0, high=1.0, rng=None):
     Space, Hammersly = _load_skopt_sampler()
     if Space is not None and Hammersly is not None:
         dims = [(low, high) for _ in range(n_dim)]
         sampler = Hammersly()
         return np.asarray(sampler.generate(Space(dims).dimensions, n_samples), dtype=np.float32)
-    return np.random.uniform(low, high, size=(n_samples, n_dim)).astype(np.float32)
+    if rng is None:
+        return np.random.uniform(low, high, size=(n_samples, n_dim)).astype(np.float32)
+    return rng.uniform(low, high, size=(n_samples, n_dim)).astype(np.float32)
 
 
 def _normalize_rows(x, ord_value):
@@ -38,8 +40,9 @@ def _normalize_rows(x, ord_value):
     return x / norms
 
 
-def sampling_sphere(n_samples, n_dim):
-    x = _unit_box_samples(n_samples, n_dim, 0.0, 1.0)
+def sampling_sphere(n_samples, n_dim, seed=None):
+    rng = None if seed is None else np.random.RandomState(int(seed))
+    x = _unit_box_samples(n_samples, n_dim, 0.0, 1.0, rng=rng)
     r = x[:, [0]] ** (1.0 / n_dim)
     for n in range(1, n_dim):
         if n == 1:

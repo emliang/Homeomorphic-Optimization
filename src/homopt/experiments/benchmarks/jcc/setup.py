@@ -18,9 +18,9 @@ def normalize_jcc_linear_problem_config(
     problem_config=None,
 ):
     merged_problem = merged(None, problem_config)
-    resolved_family = str(
-        merged_problem.pop("problem_family", merged_problem.pop("family", problem_family))
-    ).strip().lower()
+    if "family" in merged_problem:
+        raise ValueError("problem_config key 'family' is retired; use 'problem_family'.")
+    resolved_family = str(merged_problem.pop("problem_family", problem_family)).strip().lower()
     if resolved_family not in {"jcc_linear", "jccim"}:
         raise ValueError(f"Unsupported JCC chance problem family: {resolved_family}")
     return {
@@ -37,15 +37,14 @@ def normalize_jcc_linear_problem_config(
 
 def _normalize_jcc_linear_solver_group(default_solver_name, default_config, payload):
     translated_payload = merged({}, payload)
-    invalid = sorted({"name", "options"}.intersection(translated_payload))
+    invalid = sorted({"name", "options", "solver_name"}.intersection(translated_payload))
     if invalid:
         raise ValueError(
             f"Unsupported solver_configs keys: {invalid}. "
-            "Use solver or solver_name with solver_options."
+            "Use solver with solver_options."
         )
     cfg = merged(default_config, translated_payload)
-    solver_name = cfg.pop("solver_name", cfg.get("solver", default_solver_name))
-    cfg["solver"] = solver_name
+    cfg["solver"] = cfg.get("solver", default_solver_name)
     cfg["solver_options"] = dict(cfg.get("solver_options") or {})
     return cfg
 
@@ -83,6 +82,32 @@ def normalize_jcc_linear_solver_configs(
     return canonical
 
 
+def _build_jcc_problem_family(
+    *,
+    num_bus,
+    n_scenarios,
+    epsilon,
+    demand_std,
+    seed,
+    runtime_device,
+    runtime_dtype,
+    problem_config=None,
+):
+    """Build one unbound JCC-DC-OPF family for a parametric learning route."""
+
+    problem_cfg = normalize_jcc_problem_config(
+        n_scenarios=n_scenarios,
+        epsilon=epsilon,
+        demand_std=demand_std,
+        seed=seed,
+        problem_config=problem_config,
+    )
+    return JCCDCOPFProblem(num_bus=int(num_bus), config=problem_cfg).with_runtime(
+        device=runtime_device,
+        dtype=runtime_dtype,
+    )
+
+
 def _build_jcc_problem(
     *,
     num_bus,
@@ -94,23 +119,23 @@ def _build_jcc_problem(
     runtime_dtype,
     problem_config=None,
 ):
-    """Build one JCC-DC-OPF instance with the requested runtime and data source."""
+    """Build and explicitly bind one fixed JCC-DC-OPF benchmark instance."""
 
-    problem_cfg = normalize_jcc_problem_config(
+    problem_family = _build_jcc_problem_family(
+        num_bus=num_bus,
         n_scenarios=n_scenarios,
         epsilon=epsilon,
         demand_std=demand_std,
         seed=seed,
+        runtime_device=runtime_device,
+        runtime_dtype=runtime_dtype,
         problem_config=problem_config,
     )
-    problem = JCCDCOPFProblem(num_bus=int(num_bus), config=problem_cfg).with_runtime(
-        device=runtime_device,
-        dtype=runtime_dtype,
-    )
-    return bind_singleton_problem_instance(problem, seed=seed)
+    return bind_singleton_problem_instance(problem_family, seed=seed)
 
 __all__ = [
     "_build_jcc_problem",
+    "_build_jcc_problem_family",
     "normalize_jcc_linear_problem_config",
     "normalize_jcc_linear_solver_configs",
 ]

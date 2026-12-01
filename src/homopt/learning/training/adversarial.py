@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from time import perf_counter
 
 from torch.utils.data import DataLoader
 
 from homopt.learning.adversarial.common import _save_checkpoint_artifact, _save_json, _select_device
 from homopt.learning.adversarial.data import get_model_checkpoint, load_data
 from homopt.models.adversarial import ModelTrainer, build_model
-from homopt.utils import set_global_seed
+from homopt.utils import set_global_seed, synchronized_perf_counter
 from homopt.utils.io import ensure_dir
 
 
@@ -41,10 +40,10 @@ def train_adversarial_model(
     model = build_model(dataset_config).to(device)
     trainer = ModelTrainer(model, device, checkpoint_path, learning_rate=learning_rate)
 
-    start = perf_counter()
+    start = synchronized_perf_counter(device)
     trainer.train(train_loader, epochs=epochs, verbose=bool(verbose), log_every=log_every)
     test_accuracy = trainer.evaluate(test_loader)
-    elapsed = perf_counter() - start
+    elapsed = synchronized_perf_counter(device) - start
 
     summary = {
         "dataset": dataset_name,

@@ -58,7 +58,8 @@ class _ToyLearningProblem(ParametricProblemBase):
         self.nvar = int(n_var)
         self.is_parametric = True
 
-    def objective_xy(self, x, y):
+    def objective_xy(self, x, y, objective_batch=None):
+        del objective_batch
         target = 0.5 * x
         return ((y - target) ** 2).sum(dim=-1, keepdim=True)
 

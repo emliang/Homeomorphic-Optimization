@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import inspect
-
 import torch
 
-from homopt.problems import normalize_constraint_violation
+from homopt.problems.evaluation import evaluate_parametric_constraint_violation
 
 
 def _objective_xy(problem, input_params, y, objective_batch=None):
-    objective_fn = problem.objective_xy
-    signature = inspect.signature(objective_fn)
-    if "objective_batch" in signature.parameters:
-        return objective_fn(input_params, y, objective_batch=objective_batch)
-    return objective_fn(input_params, y)
+    return problem.objective_xy(
+        input_params,
+        y,
+        objective_batch=objective_batch,
+    )
 
 
 def _solution_error(prediction, reference):
@@ -26,6 +24,12 @@ def _solution_error(prediction, reference):
         "mae": float(diff.abs().mean().item()),
         "max": float(diff.abs().max().item()),
     }
+
+
+def _max_violation_per_instance(violation):
+    if violation.shape[1] == 0:
+        return violation.new_zeros((violation.shape[0],))
+    return violation.max(dim=1).values
 
 
 def summarize_prediction_route(
@@ -42,20 +46,54 @@ def summarize_prediction_route(
 
     raw_y = predictor.predict(input_params)
     refined_y = refiner.refine(problem, input_params, raw_y)
+    return summarize_prediction_decisions(
+        problem,
+        input_params,
+        raw_y,
+        refined_y,
+        predictor_name=predictor.name,
+        refiner_name=refiner.name,
+        tol=tol,
+        include_predictions=include_predictions,
+        objective_batch=objective_batch,
+        reference_y=reference_y,
+    )
+
+
+def summarize_prediction_decisions(
+    problem,
+    input_params,
+    raw_y,
+    refined_y,
+    *,
+    predictor_name,
+    refiner_name,
+    tol=1e-8,
+    include_predictions=False,
+    objective_batch=None,
+    reference_y=None,
+):
+    """Evaluate already-computed predictions without including work in runtime."""
 
     raw_obj = _objective_xy(problem, input_params, raw_y, objective_batch=objective_batch)
     refined_obj = _objective_xy(problem, input_params, refined_y, objective_batch=objective_batch)
-    raw_cons = normalize_constraint_violation(problem.constraint_residual_xy(input_params, raw_y, clip=False))
-    refined_cons = normalize_constraint_violation(problem.constraint_residual_xy(input_params, refined_y, clip=False))
+    raw_constraint_violation = evaluate_parametric_constraint_violation(
+        problem,
+        problem.constraint_residual_xy(input_params, raw_y, clip=False),
+    )
+    refined_constraint_violation = evaluate_parametric_constraint_violation(
+        problem,
+        problem.constraint_residual_xy(input_params, refined_y, clip=False),
+    )
 
-    raw_violation = raw_cons.max(dim=1)[0]
-    refined_violation = refined_cons.max(dim=1)[0]
+    raw_violation = _max_violation_per_instance(raw_constraint_violation)
+    refined_violation = _max_violation_per_instance(refined_constraint_violation)
     raw_feasibility_rate = float((raw_violation <= tol).float().mean().item())
     refined_feasibility_rate = float((refined_violation <= tol).float().mean().item())
 
     summary = {
-        "predictor": predictor.name,
-        "refiner": refiner.name,
+        "predictor": str(predictor_name),
+        "refiner": str(refiner_name),
         "raw_objective_mean": float(raw_obj.mean().item()),
         "refined_objective_mean": float(refined_obj.mean().item()),
         "raw_feasibility_rate": raw_feasibility_rate,
@@ -88,3 +126,6 @@ def summarize_prediction_route(
         summary["raw_predictions"] = raw_y.detach().cpu().numpy()
         summary["refined_predictions"] = refined_y.detach().cpu().numpy()
     return summary
+
+
+__all__ = ["summarize_prediction_decisions", "summarize_prediction_route"]

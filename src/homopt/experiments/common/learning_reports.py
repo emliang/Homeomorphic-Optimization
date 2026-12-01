@@ -34,6 +34,7 @@ def save_parametric_learning_artifacts(
     metrics,
     rows,
     prediction_payload,
+    evaluation_batch_payload,
     artifact_prefix,
     plot_prefix=None,
 ):
@@ -52,12 +53,17 @@ def save_parametric_learning_artifacts(
         markdown_key="unused_markdown",
     )
     predictions_path = save_numpy(artifact_dir / f"{artifact_prefix}_predictions.npy", prediction_payload)
+    evaluation_batch_path = save_numpy(
+        artifact_dir / f"{artifact_prefix}_evaluation_batch.npy",
+        evaluation_batch_payload,
+    )
     plot_artifacts = save_parametric_learning_plots(output_dir, rows, plot_prefix=plot_prefix)
     return {
         **artifacts,
         **plot_artifacts,
         "summary": artifact_ref(output_dir, summary_path),
         "predictions": artifact_ref(output_dir, predictions_path),
+        "evaluation_batch": artifact_ref(output_dir, evaluation_batch_path),
     }
 
 
@@ -103,14 +109,26 @@ def save_parametric_learning_plots(output_dir, rows, *, plot_prefix):
         ("learning_feasibility", "feasibility_rate", "Feasibility rate", f"{plot_prefix}_feasibility.pdf", False),
         ("learning_violation", "violation_mean", "Mean violation", f"{plot_prefix}_violation.pdf", True),
         ("learning_runtime", "runtime_mean", "Running time per instance (s)", f"{plot_prefix}_runtime.pdf", False),
-        ("learning_objective_gap", "objective_gap_mean", "Relative optimality gap", f"{plot_prefix}_objective_gap.pdf", True),
+        (
+            "learning_objective_gap",
+            "objective_gap_mean",
+            "Relative objective difference to reference",
+            f"{plot_prefix}_objective_gap.pdf",
+            True,
+        ),
         ("learning_solution_mse", "solution_mse", "Solution MSE", f"{plot_prefix}_solution_mse.pdf", True),
     )
     artifacts = {}
+    output_root = artifact_root(output_dir)
     for artifact_name, key, ylabel, filename, positive_log in plot_specs:
         path = _learning_bar_plot(output_dir, rows, key=key, ylabel=ylabel, filename=filename, positive_log=positive_log)
         if path is not None:
             artifacts[artifact_name] = artifact_ref(output_dir, path)
+        else:
+            # A rerun is a complete replacement of the active comparison. Do
+            # not leave a reference-quality plot from an older configuration
+            # beside a new run that has no corresponding metric.
+            (output_root / filename).unlink(missing_ok=True)
     return artifacts
 
 

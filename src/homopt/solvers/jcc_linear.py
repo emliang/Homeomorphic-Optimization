@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from time import perf_counter
 
 import numpy as np
 
+from homopt.problems.binding import require_fixed_problem
 from homopt.problems.jcc.linear import _as_numpy, _evaluate_chance_metrics
 from homopt.solvers.common import _normalized_exact_solver_result
 from homopt.solvers.cvxpy import CVXPY_INTEGER_SOLVER_PRIORITY, CVXPY_SOLVER_PRIORITY, _solve_cvxpy_problem
@@ -27,12 +29,18 @@ def _require_cvxpy():
     return cp
 
 
+def _required_feasible_scenarios(problem):
+    """Return the integer scenario count required by the chance constraint."""
+
+    return int(math.ceil(int(problem.n_scenarios) * (1.0 - float(problem.epsilon))))
+
+
 class _BaseJCCLinearSolver:
     default_solver = None
 
     def __init__(self, problem, solver_config=None):
         self.cp = _require_cvxpy()
-        self.problem = problem
+        self.problem = require_fixed_problem(problem, consumer=type(self).__name__)
         self.config = {
             "solver": self.default_solver,
             "solver_options": {},
@@ -91,7 +99,7 @@ class _BaseJCCLinearSolver:
             preferred_solver=solver or self.config.get("solver"),
         )
 
-    def _finalize_raw_result(self, *, x_input, y_var, problem):
+    def _finalize_raw_result(self, *, y_var, problem):
         status = str(problem.status)
         if y_var.value is None:
             return {
@@ -103,7 +111,7 @@ class _BaseJCCLinearSolver:
                 "max_violation": float("inf"),
             }
         solution = np.asarray(y_var.value, dtype=np.float32).reshape(-1)
-        metrics = _evaluate_chance_metrics(self.problem, x_input, solution)
+        metrics = _evaluate_chance_metrics(self.problem, solution)
         return {
             "x_optimal": solution,
             "status": status,
@@ -126,11 +134,11 @@ class JCCLinearSolver(_BaseJCCLinearSolver):
         for scenario_idx in range(self.problem.n_scenarios):
             residual = x_input + self.problem.W_np[scenario_idx] - self.problem.A_np @ y
             constraints.append(residual <= big_m * (1 - z[scenario_idx]))
-        constraints.append(self.cp.sum(z) >= self.problem.n_scenarios * (1.0 - self.problem.epsilon))
+        constraints.append(self.cp.sum(z) >= _required_feasible_scenarios(self.problem))
         objective = self._projection_or_objective(y, solve_type=solve_type, x_init=x_init)
         problem = self.cp.Problem(objective, constraints)
         self._solve_cvxpy_problem(problem, y_var=y, solve_type=solve_type, x_init=x_init, solver=solver, options=options)
-        return self._finalize_raw_result(x_input=x_input, y_var=y, problem=problem)
+        return self._finalize_raw_result(y_var=y, problem=problem)
 
 
 class JCCLinearCVaRSolver(_BaseJCCLinearSolver):
@@ -155,7 +163,7 @@ class JCCLinearCVaRSolver(_BaseJCCLinearSolver):
         objective = self._projection_or_objective(y, solve_type=solve_type, x_init=x_init)
         problem = self.cp.Problem(objective, constraints)
         self._solve_cvxpy_problem(problem, y_var=y, solve_type=solve_type, x_init=x_init, solver=solver, options=options)
-        return self._finalize_raw_result(x_input=x_input, y_var=y, problem=problem)
+        return self._finalize_raw_result(y_var=y, problem=problem)
 
 
 class JCCLinearRobustScenarioSolver(_BaseJCCLinearSolver):
@@ -173,7 +181,7 @@ class JCCLinearRobustScenarioSolver(_BaseJCCLinearSolver):
         objective = self._projection_or_objective(y, solve_type=solve_type, x_init=x_init)
         problem = self.cp.Problem(objective, constraints)
         self._solve_cvxpy_problem(problem, y_var=y, solve_type=solve_type, x_init=x_init, solver=solver, options=options)
-        return self._finalize_raw_result(x_input=x_input, y_var=y, problem=problem)
+        return self._finalize_raw_result(y_var=y, problem=problem)
 
 
 

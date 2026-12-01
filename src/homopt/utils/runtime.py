@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 import subprocess
+from time import perf_counter
 from typing import Optional
 
 import numpy as np
@@ -96,6 +97,31 @@ def get_least_utilized_gpu():
         return "cpu"
 
 
+def synchronize_torch_device(device=None):
+    """Wait for pending CUDA work on ``device`` before timing or serialization.
+
+    CPU and unavailable-CUDA runtimes are intentionally no-ops.  Callers should
+    pass the device that owns the tensors being measured so multi-GPU runs do
+    not accidentally synchronize an unrelated current device.
+    """
+
+    if not torch.cuda.is_available():
+        return
+    if device is None:
+        torch.cuda.synchronize()
+        return
+    runtime_device = torch.device(device)
+    if runtime_device.type == "cuda":
+        torch.cuda.synchronize(runtime_device)
+
+
+def synchronized_perf_counter(device=None):
+    """Return ``perf_counter()`` after completing queued work on ``device``."""
+
+    synchronize_torch_device(device)
+    return perf_counter()
+
+
 def set_global_seed(seed: Optional[int]):
     if seed is None:
         return
@@ -115,4 +141,6 @@ __all__ = [
     "resolve_torch_device",
     "resolve_torch_dtype",
     "set_global_seed",
+    "synchronize_torch_device",
+    "synchronized_perf_counter",
 ]

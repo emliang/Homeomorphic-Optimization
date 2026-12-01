@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import time
-
 import numpy as np
 import torch
 import torch.nn as nn
 
 from homopt.models.ipnn import IPNN, NoiseModule, load_ipnn_mapping, save_ipnn_mapping
+from homopt.utils import synchronized_perf_counter
 
 from .utils import (
     build_adamw_with_step_scheduler,
@@ -98,7 +97,7 @@ def train_ipnn_mapping(data, args, save_dir, input_tensor=None):
             print(f"IPNN pre-training {iteration}: mse={loss.detach().item():.6f}", end="\r")
 
     for iteration in range(total_iteration):
-        start = time.perf_counter()
+        start = synchronized_perf_counter(runtime_device)
         model.train()
         batch_idx = draw_batch_indices(training_sample, batch_size)
         input_batch = input_tensor[batch_idx]
@@ -119,7 +118,7 @@ def train_ipnn_mapping(data, args, save_dir, input_tensor=None):
 
         penalty_list.append(float(penalty_loss.detach().cpu().item()))
         gamma_list.append(float(reg_loss.detach().cpu().item()))
-        training_time_list.append(float(time.perf_counter() - start))
+        training_time_list.append(float(synchronized_perf_counter(runtime_device) - start))
 
         if iteration % results_save_freq == 0:
             model.eval()

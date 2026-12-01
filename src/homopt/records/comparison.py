@@ -18,6 +18,8 @@ COMPARISON_ROW_FIELDS = (
     "iterations",
     "avg_outer_iter_time",
     "mean_inner_iter_time",
+    "total_inner_steps",
+    "mean_inner_step_time",
     "mean_solver_iter_time",
     "initial_ip_time",
     "initial_transform_time",
@@ -25,6 +27,9 @@ COMPARISON_ROW_FIELDS = (
     "last_trans_time",
     "equality_violation",
     "inequality_violation",
+    "returned_point_kind",
+    "returned_point_selection_metric",
+    "returned_point_iteration",
     "objective_mean",
     "feasibility_rate",
     "violation_mean",
@@ -45,6 +50,8 @@ INSTANCE_TIMING_FIELDS = (
     "mean_outer_iter_time",
     "total_inner_iter_time",
     "mean_inner_iter_time",
+    "total_inner_steps",
+    "mean_inner_step_time",
     "total_solver_iter_time",
     "mean_solver_iter_time",
     "initial_ip_time",
@@ -56,6 +63,7 @@ SUMMARY_TIMING_MEAN_FIELDS = (
     "total_wall_time",
     "avg_outer_iter_time",
     "mean_inner_iter_time",
+    "mean_inner_step_time",
     "mean_solver_iter_time",
     "initial_ip_time",
     "initial_transform_time",
@@ -165,11 +173,63 @@ def summarize_comparison_rows(rows):
     }
 
 
+def _comparison_has_multiple_instances(rows, summary_rows):
+    """Detect raw or already-aggregated multi-instance comparison inputs."""
+
+    labels = [(str(row.get("route")), str(row.get("method"))) for row in rows]
+    if len(labels) != len(set(labels)):
+        return True
+    for row in [*rows, *summary_rows]:
+        num_instances = row.get("num_instances")
+        if num_instances is not None and int(num_instances) > 1:
+            return True
+    return False
+
+
+def build_multi_instance_comparison_views(rows, *, summary_rows=None):
+    """Build aggregate views without promoting one instance row to a winner.
+
+    Every instance row is an algorithm's returned point (normally its final
+    iterate).  A multi-instance study must aggregate those rows by method; a
+    raw-row "best" would otherwise amount to choosing one favorable instance.
+    """
+
+    rows = list(rows)
+    if summary_rows is None:
+        summary_rows = summarize_comparison_rows_by_method(rows)
+    summary_rows = list(summary_rows)
+    num_instances = max(
+        (int(row.get("num_instances", 1) or 1) for row in summary_rows),
+        default=0,
+    )
+    comparison_summary = {
+        "objective": None,
+        "feasible": None,
+        "best_method": None,
+        "comparison_scope": "multi_instance",
+        "selection_policy": "none",
+        "num_instances": num_instances,
+    }
+    views = {
+        "objective": None,
+        "feasible": None,
+        "instance_rows": rows,
+        "method_summary_rows": summary_rows,
+        "comparison_rows": rows,
+        "comparison_summary": comparison_summary,
+        "best_method": None,
+    }
+    views["comparison_summary_rows"] = summary_rows
+    return views
+
+
 def build_comparison_views(rows, *, summary_rows=None):
     rows = list(rows)
     if summary_rows is None:
         summary_rows = summarize_comparison_rows_by_method(rows)
     summary_rows = list(summary_rows)
+    if _comparison_has_multiple_instances(rows, summary_rows):
+        return build_multi_instance_comparison_views(rows, summary_rows=summary_rows)
     comparison_summary = summarize_comparison_rows(rows)
     views = {
         "objective": comparison_summary["objective"],
@@ -211,9 +271,13 @@ def make_single_instance_summary_row(
         "iterations": summary.get("iterations"),
         "hom_map_forward_mode": summary.get("hom_map_forward_mode"),
         "hom_map_smooth": summary.get("hom_map_smooth"),
+        "hom_map_smooth_scope": summary.get("hom_map_smooth_scope"),
         "hom_map_smooth_tie_tol": summary.get("hom_map_smooth_tie_tol"),
         "hom_map_smooth_temperature": summary.get("hom_map_smooth_temperature"),
         "first_order_lagrangian_gap": summary.get("final_first_order_lagrangian_gap"),
+        "returned_point_kind": summary.get("returned_point_kind"),
+        "returned_point_selection_metric": summary.get("returned_point_selection_metric"),
+        "returned_point_iteration": summary.get("returned_point_iteration"),
     }
     row_extras.update({key: summary.get(key) for key in INSTANCE_TIMING_FIELDS})
     total_iter_time = summary.get("total_iter_time")

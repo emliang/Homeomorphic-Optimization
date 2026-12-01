@@ -12,6 +12,7 @@ CONVEX_METHOD_LABELS = {
     "Prox-Penalty": "PPP",
     "ALM": "ALM",
     "Prox-ALM": "PALM",
+    "Linearized-ALM": "Linearized-ALM",
     "Hom-ALM": "Hom-ALM",
     "Prox-Hom-ALM": "Hom-PALM",
     "Penalty-EQ": "Penalty-Eq",
@@ -22,7 +23,6 @@ CONVEX_METHOD_LABELS = {
 
 STIEFEL_METHOD_LABELS = {
     **CONVEX_METHOD_LABELS,
-    "StiefelRetraction": "Retraction-Penalty",
     "StiefelRetractionPenalty": "Retraction-Penalty",
     "StiefelRetractionALM": "Retraction-ALM",
     "ALM-EQ-PGD": "ALM-Eq-PGD",

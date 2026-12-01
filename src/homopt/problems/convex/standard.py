@@ -1,13 +1,21 @@
 """Standard deterministic convex optimization problem families."""
 
 import torch
-
-from homopt.problems.base import FixedProblemParametricAdapter, TensorRuntimeMixin
+from homopt.problems.base import BaseProblem, TensorRuntimeMixin
+from homopt.problems.calculus import (
+    autograd_penalty_gradient,
+    autograd_radial_dual_gradient,
+    radial_primal_payoff,
+    transformed_objective,
+    transformed_objective_gradient,
+)
 
 from .core import _load_convex_core_config, _radial_quadratic_dual_value, _square, _tensor_or_none
 
 
-class ConvexOpt(TensorRuntimeMixin):
+class ConvexOpt(BaseProblem, TensorRuntimeMixin):
+    has_eq = False
+
     def __init__(self, config) -> None:
         """
         min_x 1/2 x^T Q x + p x
@@ -22,15 +30,34 @@ class ConvexOpt(TensorRuntimeMixin):
     def __str__(self):
         return 'SOCP'
 
+    def instance_identity_payload(self):
+        return {
+            "Q": self.Q, "p": self.p,
+            "L": self.L, "U": self.U,
+            "A": self.A, "b": self.b,
+            "Qq": self.Qq, "pq": self.pq, "bq": self.bq,
+            "G": self.G, "h": self.h, "C": self.C, "d": self.d,
+        }
+
     def to_float32(self):
-        for attr_name in dir(self):
-            attr = getattr(self, attr_name)
-            if isinstance(attr, torch.Tensor):
-                setattr(self, attr_name, attr.float())
-        return self
+        return self.to_dtype(torch.float32)
 
     def objective_x(self, x):
         return torch.sum(0.5 * (x @ self.Q) * x + self.p * x, dim=-1, keepdim=True)
+
+    def proximal_x(self, x, step_size=None):
+        """Apply the cheap proximal map used by x-space linearized ALM.
+
+        For the deterministic convex families, the prox term is the indicator
+        of the configured box ``[L, U]``.  The step size is accepted to keep
+        the problem-owned prox contract uniform, although box projection does
+        not depend on it.
+        """
+
+        del step_size
+        lower = self.L.to(device=x.device, dtype=x.dtype)
+        upper = self.U.to(device=x.device, dtype=x.dtype)
+        return torch.maximum(torch.minimum(x, upper), lower)
 
     def inequality_constraint_terms_x(self, x):
         """Assemble the shared inequality residual blocks for convex problem families."""
@@ -165,14 +192,10 @@ class ConvexOpt(TensorRuntimeMixin):
         raise NotImplementedError
 
     def gradient_penalty_x(self, x):
-        x_detached = x.detach().requires_grad_(True)
-        violation = 0.5 * _square(self.constraint_x(x_detached, clip=True)).sum(-1)
-        grad = torch.autograd.grad(violation, x_detached, create_graph=False)[0]
-        return grad
+        return autograd_penalty_gradient(self, x)
 
     def objective_z(self, z, hom_map=None, hom_map_method="autograd"):
-        x = hom_map.forward(z, method=hom_map_method)
-        return self.objective_x(x)
+        return transformed_objective(self, z, hom_map, hom_map_method)
 
     def gradient_objective_z(self, z, hom_map=None, method="autograd", hom_map_method="autograd", x=None, hom_state=None):
         """Compute gradient of objective function with respect to z using chain rule
@@ -182,27 +205,19 @@ class ConvexOpt(TensorRuntimeMixin):
         Returns:
             gradient (1 x n)
         """
-        if method == 'autograd':
-            z_detached = z.detach().requires_grad_(True)
-            obj = self.objective_z(z_detached, hom_map, hom_map_method=hom_map_method)
-            grad_z = torch.autograd.grad(obj, z_detached, create_graph=False)[0]
-        elif method == 'explicit':
-            if hom_map is None:
-                raise ValueError("hom_map is required for explicit z-space objective gradient.")
-            if x is None:
-                x, hom_state = hom_map.forward(z, method=hom_map_method, return_state=True)
-            grad_x = self.gradient_objective_x(x)
-            grad_z = hom_map.vjp(z, grad_x, method=hom_map_method, state=hom_state)
-        else:
-            raise ValueError(f"Unsupported ConvexOpt z-objective gradient method: {method}")
-        return grad_z
+        return transformed_objective_gradient(
+            self,
+            z,
+            hom_map,
+            method=method,
+            hom_map_method=hom_map_method,
+            x=x,
+            hom_state=hom_state,
+        )
 
     def radial_primal_obj(self, x, hom_map=None):
         """Positive radial primal payoff used by the generalized RD baseline."""
-        if hom_map is None:
-            raise ValueError('hom_map is None')
-        center = hom_map.center.to(device=x.device, dtype=x.dtype)
-        return 1 + self.objective_x(center) - self.objective_x(x)
+        return radial_primal_payoff(self, x, hom_map)
 
     def radial_dual_objective(self, x, hom_map=None):
         """Generalized radial dual objective using the active feasible-set gauge."""
@@ -219,13 +234,7 @@ class ConvexOpt(TensorRuntimeMixin):
 
     def radial_dual_objective_gradient(self, x, hom_map=None, method="autograd"):
         """Compute a subgradient of the generalized radial dual objective."""
-        if hom_map is None:
-            raise ValueError('hom_map is None')
-        if method == 'autograd':
-            x_detached = x.detach().requires_grad_(True)
-            obj = self.radial_dual_objective(x_detached, hom_map)
-            return torch.autograd.grad(obj, x_detached, create_graph=False)[0]
-        raise NotImplementedError
+        return autograd_radial_dual_gradient(self, x, hom_map, method)
 
 class ConvexOptEq(ConvexOpt):
     """
@@ -238,6 +247,8 @@ class ConvexOptEq(ConvexOpt):
            ||G_i x + h_i||_2 <= C_i^T x + d_i
            A_eq x = b_eq
     """
+    has_eq = True
+
     def __init__(self, config) -> None:
         _load_convex_core_config(self, config)
         self.A_eq = _tensor_or_none(config.get('A_eq')) # m_eq * n
@@ -246,6 +257,9 @@ class ConvexOptEq(ConvexOpt):
             raise ValueError("ConvexOptEq requires both A_eq and b_eq, or neither.")
         self.n_eq = self.A_eq.shape[0] if self.A_eq is not None else 0
         self.eq_cons = range(self.ncon, self.ncon+self.n_eq)
+
+    def instance_identity_payload(self):
+        return {**super().instance_identity_payload(), "A_eq": self.A_eq, "b_eq": self.b_eq}
 
     def eq_constraint_x(self, x):
         if self.A_eq is not None:
@@ -488,17 +502,4 @@ class ConvexOptEq(ConvexOpt):
         return grad_z
 
 
-class ParametricConvexProblem(FixedProblemParametricAdapter):
-    """Learning-route view for deterministic convex families.
-
-    This adapter treats a fixed convex optimization problem as a degenerate
-    parametric family: the external instance input is accepted for API
-    consistency, while objective/constraint evaluation is delegated to the
-    wrapped convex problem on the decision variable itself.
-    """
-
-    def __init__(self, convex_problem):
-        self.convex_problem = convex_problem
-        super().__init__(convex_problem, name=type(convex_problem).__name__)
-
-__all__ = ["ConvexOpt", "ConvexOptEq", "ParametricConvexProblem"]
+__all__ = ["ConvexOpt", "ConvexOptEq"]

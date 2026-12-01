@@ -2,12 +2,20 @@
 
 import torch
 
-from homopt.problems.base import TensorRuntimeMixin
+from homopt.problems.base import BaseProblem, TensorRuntimeMixin
+from homopt.problems.calculus import (
+    autograd_penalty_gradient,
+    autograd_radial_dual_gradient,
+    explicit_lagrangian_gradient,
+    radial_primal_payoff,
+    transformed_objective,
+    transformed_objective_gradient,
+)
 
 from .core import _radial_quadratic_dual_value, _square
 
 
-class ToyStarOpt(TensorRuntimeMixin):
+class ToyStarOpt(BaseProblem, TensorRuntimeMixin):
     def __init__(self, alpha=1, num_star=4) -> None:
         self.alpha = alpha
         self.num_star = num_star
@@ -23,10 +31,28 @@ class ToyStarOpt(TensorRuntimeMixin):
     def __str__(self):
         return f'Star_{self.num_star}_{self.alpha}'
 
+    def instance_identity_payload(self):
+        return {
+            "alpha": self.alpha,
+            "num_star": self.num_star,
+            "obj_center": self.obj_center,
+            "w": self.w,
+        }
+
     def scaling(self, x):
         """Compute the scaling factor gamma."""
-        theta = x[:,[1]]/x[:,[0]]
-        return 1 + self.alpha * torch.sin(self.num_star * torch.atan(theta))
+        # The star boundary is radial, but its angle is undefined at the
+        # origin.  The origin is strictly feasible, so give it the continuous
+        # radial-limit value gamma(0)=1 instead of producing 0/0.  This is
+        # especially important because gauge-center experiments start there.
+        norms = torch.norm(x, dim=-1, p=2, keepdim=True)
+        values = torch.ones_like(norms)
+        valid = (norms > 0).view(-1)
+        if valid.any():
+            x_valid = x[valid]
+            theta = x_valid[:, [1]] / x_valid[:, [0]]
+            values[valid] = 1 + self.alpha * torch.sin(self.num_star * torch.atan(theta))
+        return values
     # Forward and inverse transformations
     # def psi_forward(self, z):
     #     """Transform from z-space to x-space."""
@@ -38,10 +64,22 @@ class ToyStarOpt(TensorRuntimeMixin):
 
     #    # Gradient functions
     def gradient_scaling(self, x):
-        theta = x[:,[1]]/x[:,[0]]
-        grad = self.alpha * self.num_star * torch.cos(self.num_star * torch.atan(theta)) \
-                /  torch.sum(x**2, dim=-1,keepdim=True) \
-                * torch.cat([-x[:,[1]], x[:,[0]]],dim=-1)
+        # No angular derivative is defined at the center.  Returning the zero
+        # subgradient there keeps the feasible gauge center numerically stable
+        # without changing the formula away from it.
+        norm_sq = torch.sum(x**2, dim=-1, keepdim=True)
+        grad = torch.zeros_like(x)
+        valid = (norm_sq > 0).view(-1)
+        if valid.any():
+            x_valid = x[valid]
+            theta = x_valid[:, [1]] / x_valid[:, [0]]
+            grad[valid] = (
+                self.alpha
+                * self.num_star
+                * torch.cos(self.num_star * torch.atan(theta))
+                / norm_sq[valid]
+                * torch.cat([-x_valid[:, [1]], x_valid[:, [0]]], dim=-1)
+            )
         return grad
 
     # Objective functions
@@ -84,37 +122,36 @@ class ToyStarOpt(TensorRuntimeMixin):
             return cons
 
     def gradient_constraint_x(self, x, clip=True, dual_var=None):
-        grad = x / torch.norm(x, dim=-1, p=2, keepdim=True) - self.gradient_scaling(x)
+        norm = torch.norm(x, dim=-1, p=2, keepdim=True)
+        unit_direction = x / norm.clamp_min(1e-12)
+        unit_direction = torch.where(norm > 1e-12, unit_direction, torch.zeros_like(x))
+        grad = unit_direction - self.gradient_scaling(x)
         if clip:
-            if self.constraint_x(x) == 0:
-                grad = grad * 0
+            # The derivative of the clipped violation is zero throughout the
+            # feasible interior (including the non-differentiable center).
+            grad = grad * (self.constraint_x(x, clip=False) > 0).to(dtype=x.dtype)
         else:
             grad = grad * dual_var
         return grad
 
     def gradient_lagrangian_x(self, x, dual_var, penalty_coef=None, proximal_coef=None, x_outer=None, method="explicit"):
-        del method
-        residual = self.constraint_x(x, clip=False)
-        weights = dual_var
-        if penalty_coef is not None:
-            weights = weights + penalty_coef * torch.clamp(residual, min=0)
-        grad = self.gradient_objective_x(x) + self.gradient_constraint_x(x, clip=False, dual_var=weights)
-        if proximal_coef is not None and x_outer is not None:
-            grad = grad + proximal_coef * (x - x_outer)
-        return grad
+        if method != "explicit":
+            raise NotImplementedError(f"{type(self).__name__} supports only the explicit Lagrangian gradient.")
+        return explicit_lagrangian_gradient(
+            self,
+            x,
+            dual_var,
+            penalty_coef,
+            proximal_coef,
+            x_outer,
+        )
 
     def gradient_penalty_x(self, x):
-        x_detached = x.detach().requires_grad_(True)
-        violation = 0.5 * _square(self.constraint_x(x_detached, clip=True)).sum(-1)
-        grad = torch.autograd.grad(violation, x_detached, create_graph=False)[0]
-        return grad
+        return autograd_penalty_gradient(self, x)
 
     def radial_primal_obj(self, x, hom_map=None):
         """Positive radial primal payoff used by the generalized RD baseline."""
-        if hom_map is None:
-            raise ValueError('hom_map is None')
-        center = hom_map.center.to(device=x.device, dtype=x.dtype)
-        return 1 + self.objective_x(center) - self.objective_x(x)
+        return radial_primal_payoff(self, x, hom_map)
 
     def radial_dual_objective(self, x, hom_map=None):
         """Generalized radial dual objective using the active feasible-set gauge."""
@@ -130,16 +167,10 @@ class ToyStarOpt(TensorRuntimeMixin):
 
     def radial_dual_objective_gradient(self, x, hom_map=None, method="autograd"):
         """Compute a subgradient of the generalized radial dual objective."""
-        if hom_map is None:
-            raise ValueError('hom_map is None')
-        if method == 'autograd':
-            x_detached = x.detach().requires_grad_(True)
-            obj = self.radial_dual_objective(x_detached, hom_map)
-            return torch.autograd.grad(obj, x_detached, create_graph=False)[0]
-        raise NotImplementedError
+        return autograd_radial_dual_gradient(self, x, hom_map, method)
 
 
-class PolyStarOpt(TensorRuntimeMixin):
+class PolyStarOpt(BaseProblem, TensorRuntimeMixin):
     """Two-dimensional toy problem on the intersection of poly and star sets."""
 
     def __init__(self, poly_problem, star_problem) -> None:
@@ -167,6 +198,18 @@ class PolyStarOpt(TensorRuntimeMixin):
 
     def __str__(self):
         return f"PolyStar_{self.num_star}_{self.alpha}"
+
+    def instance_identity_payload(self):
+        return {
+            "poly_problem": {
+                "implementation": f"{type(self.poly_problem).__module__}.{type(self.poly_problem).__qualname__}",
+                "parameters": self.poly_problem.instance_identity_payload(),
+            },
+            "star_problem": {
+                "implementation": f"{type(self.star_problem).__module__}.{type(self.star_problem).__qualname__}",
+                "parameters": self.star_problem.instance_identity_payload(),
+            },
+        }
 
     def objective_x(self, x):
         return self.star_problem.objective_x(x)
@@ -216,37 +259,32 @@ class PolyStarOpt(TensorRuntimeMixin):
         return objective + dual + penalty + proximal
 
     def gradient_lagrangian_x(self, x, dual_var, penalty_coef=None, proximal_coef=None, x_outer=None, method="explicit"):
-        del method
-        residual = self.constraint_x(x, clip=False)
-        weights = dual_var
-        if penalty_coef is not None:
-            weights = weights + penalty_coef * torch.clamp(residual, min=0)
-        grad = self.gradient_objective_x(x) + self.gradient_constraint_x(x, clip=False, dual_var=weights)
-        if proximal_coef is not None and x_outer is not None:
-            grad = grad + proximal_coef * (x - x_outer)
-        return grad
+        if method != "explicit":
+            raise NotImplementedError(f"{type(self).__name__} supports only the explicit Lagrangian gradient.")
+        return explicit_lagrangian_gradient(
+            self,
+            x,
+            dual_var,
+            penalty_coef,
+            proximal_coef,
+            x_outer,
+        )
 
     def gradient_penalty_x(self, x):
-        x_detached = x.detach().requires_grad_(True)
-        violation = 0.5 * _square(self.constraint_x(x_detached, clip=True)).sum(-1)
-        return torch.autograd.grad(violation, x_detached, create_graph=False)[0]
+        return autograd_penalty_gradient(self, x)
 
     def objective_z(self, z, hom_map=None, hom_map_method="autograd"):
-        if hom_map is None:
-            raise ValueError("hom_map is required for z-space objective evaluation.")
-        return self.objective_x(hom_map.forward(z, method=hom_map_method))
+        return transformed_objective(self, z, hom_map, hom_map_method)
 
     def gradient_objective_z(self, z, hom_map=None, method="autograd", hom_map_method="autograd", x=None, hom_state=None):
-        if method == "autograd":
-            z_detached = z.detach().requires_grad_(True)
-            obj = self.objective_z(z_detached, hom_map, hom_map_method=hom_map_method)
-            return torch.autograd.grad(obj, z_detached, create_graph=False)[0]
-        if method == "explicit":
-            if hom_map is None:
-                raise ValueError("hom_map is required for explicit z-space objective gradient.")
-            if x is None:
-                x, hom_state = hom_map.forward(z, method=hom_map_method, return_state=True)
-            return hom_map.vjp(z, self.gradient_objective_x(x), method=hom_map_method, state=hom_state)
-        raise NotImplementedError
+        return transformed_objective_gradient(
+            self,
+            z,
+            hom_map,
+            method=method,
+            hom_map_method=hom_map_method,
+            x=x,
+            hom_state=hom_state,
+        )
 
 __all__ = ["PolyStarOpt", "ToyStarOpt"]

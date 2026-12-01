@@ -9,6 +9,9 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
+from homopt.records.artifacts import result_comparison_generation
+from homopt.utils.io import atomic_write_text
+
 
 @dataclass
 class ExperimentResult:
@@ -39,13 +42,24 @@ def save_result(result: ExperimentResult, output_dir, config=None):
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
+    generation = result_comparison_generation(output_path, result.artifacts)
+    if generation is not None:
+        previous_generation = result.context.get("comparison_generation")
+        if previous_generation not in (None, generation):
+            raise ValueError("Comparison result generation mismatch: cannot publish a stale result.")
+        result.context["comparison_generation"] = generation
+
     result_path = output_path / 'result.json'
     result_payload = _json_safe(result.to_dict())
-    result_path.write_text(json.dumps(result_payload, indent=2, sort_keys=True))
-
     if config is not None:
         config_file = output_path / 'config.json'
-        config_file.write_text(json.dumps(_json_safe(config), indent=2, sort_keys=True))
+        atomic_write_text(
+            config_file,
+            json.dumps(_json_safe(config), indent=2, sort_keys=True),
+        )
+
+    # result.json is the run-level commit marker and is therefore replaced last.
+    atomic_write_text(result_path, json.dumps(result_payload, indent=2, sort_keys=True))
 
     return result_path
 
@@ -53,4 +67,7 @@ def save_result(result: ExperimentResult, output_dir, config=None):
 def load_result(output_dir):
     output_path = Path(output_dir)
     payload = json.loads((output_path / 'result.json').read_text())
+    generation = result_comparison_generation(output_path, payload.get("artifacts"))
+    if generation is not None and (payload.get("context") or {}).get("comparison_generation") != generation:
+        raise ValueError("Comparison result generation mismatch: result.json is not the active completed run.")
     return ExperimentResult(**payload)

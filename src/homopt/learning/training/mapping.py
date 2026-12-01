@@ -36,10 +36,19 @@ def build_learning_mapping_payload(
         model_payload["device"] = str(runtime_device)
     if runtime_dtype is not None:
         model_payload["dtype"] = runtime_dtype
+    resolved_train_args = dict(train_args or {})
+    if key == "inn":
+        # Materialize the training-pool seed at the public training boundary.
+        # The resolved payload, cache identity, and training record therefore
+        # all describe the same fixed instance batch.
+        default_seed = dict(problem_args or {}).get("seed", 2025)
+        resolved_train_args["training_seed"] = int(
+            resolved_train_args.get("training_seed", default_seed)
+        )
     payload = build_training_payload(
         problem_args,
         model_payload,
-        train_args,
+        resolved_train_args,
         problem_key="problem_config",
         model_key=MAPPING_MODEL_KEYS[key],
         ensure_results_save_freq=ensure_results_save_freq,

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import torch
 
-from homopt.problems import normalize_constraint_violation
-
 from ..base import BaseRefiner
 from ..bisection import BisectionConfig, bisect_segment
+from .common import max_violation
 
 
 class ProjectionRefiner(BaseRefiner):
@@ -60,10 +59,7 @@ class RayBisectionRefiner(BaseRefiner):
             raise TypeError(f"Unsupported RayBisectionRefiner kwargs: {sorted(kwargs)}")
 
         def _violation(candidate_y):
-            residual = normalize_constraint_violation(
-                problem.constraint_residual_xy(input_params, candidate_y, clip=False)
-            )
-            return residual.max(dim=1, keepdim=True)[0]
+            return max_violation(problem, input_params, candidate_y)
 
         result = bisect_segment(
             anchor=anchor,

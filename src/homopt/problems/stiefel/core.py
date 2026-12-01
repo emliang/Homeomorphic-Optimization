@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import torch
 
-from homopt.problems.base import TensorRuntimeMixin
+from homopt.problems.base import BaseProblem, TensorRuntimeMixin
+from homopt.problems.calculus import (
+    transformed_objective,
+    transformed_objective_gradient,
+)
+from homopt.utils.random import make_torch_generator
 from .config import (
     _as_float_tensor,
     _build_soc_constraint_tensors,
@@ -15,7 +20,7 @@ from .config import (
 )
 
 
-class StiefelProblem(TensorRuntimeMixin):
+class StiefelProblem(BaseProblem, TensorRuntimeMixin):
     """Orthogonality-constrained quadratic objective with convex side constraints.
 
     The deterministic form is:
@@ -97,12 +102,14 @@ class StiefelProblem(TensorRuntimeMixin):
     def __str__(self):
         return self.name
 
-    def to_dtype(self, dtype):
-        for attr_name in dir(self):
-            attr = getattr(self, attr_name)
-            if isinstance(attr, torch.Tensor) and attr.is_floating_point():
-                setattr(self, attr_name, attr.to(dtype=dtype))
-        return self
+    def instance_identity_payload(self):
+        return {
+            "n_cols": self.n_cols,
+            "A_obj": self.A_obj, "B_eq": self.B_eq,
+            "A": self.A, "b": self.b,
+            "L": self.L, "U": self.U,
+            "G": self.G, "h": self.h, "C": self.C, "d": self.d,
+        }
 
     def _matrix_view(self, x):
         if x.ndim == 1:
@@ -233,21 +240,18 @@ class StiefelProblem(TensorRuntimeMixin):
         raise NotImplementedError(f"Unsupported Stiefel lagrangian gradient method: {method}")
 
     def objective_z(self, z, hom_map=None, hom_map_method="autograd"):
-        x = hom_map.forward(z, method=hom_map_method)
-        return self.objective_x(x)
+        return transformed_objective(self, z, hom_map, hom_map_method)
 
     def gradient_objective_z(self, z, hom_map=None, method="autograd", hom_map_method="autograd", x=None, hom_state=None):
-        if method == "autograd":
-            z_detached = z.detach().requires_grad_(True)
-            obj = self.objective_z(z_detached, hom_map, hom_map_method=hom_map_method)
-            return torch.autograd.grad(obj.sum(), z_detached, create_graph=False)[0]
-        if method == "explicit":
-            if hom_map is None:
-                raise ValueError("hom_map is required for explicit Stiefel z-space objective gradient.")
-            if x is None:
-                x, hom_state = hom_map.forward(z, method=hom_map_method, return_state=True)
-            return hom_map.vjp(z, self.gradient_objective_x(x), method=hom_map_method, state=hom_state)
-        raise ValueError(f"Unsupported Stiefel z-objective gradient method: {method}")
+        return transformed_objective_gradient(
+            self,
+            z,
+            hom_map,
+            method=method,
+            hom_map_method=hom_map_method,
+            x=x,
+            hom_state=hom_state,
+        )
 
     def lagrangian_z(
         self,
@@ -361,4 +365,23 @@ class StiefelProblem(TensorRuntimeMixin):
         return riemannian_grad.reshape_as(x)
 
 
-__all__ = ["StiefelProblem"]
+def make_stiefel_initial_point(problem, x_init=None, seed=2025, *, retract=True):
+    """Create one runtime-aligned Stiefel initial point with isolated RNG state."""
+
+    device = getattr(problem, "device", torch.device("cpu"))
+    dtype = problem.A_obj.dtype
+    if x_init is None:
+        generator = make_torch_generator(seed, device=device)
+        point = torch.randn(
+            1,
+            problem.nvar,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+    else:
+        point = torch.as_tensor(x_init, device=device, dtype=dtype).view(1, -1)
+    return problem.retract(point) if retract else point
+
+
+__all__ = ["StiefelProblem", "make_stiefel_initial_point"]

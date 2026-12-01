@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 from pathlib import Path
 from time import perf_counter
 
@@ -12,10 +11,9 @@ import torch
 
 from homopt.mappings import GaugeMap
 from homopt.problems import ConvexOpt, ConvexOptEq, create_test_problem
-from homopt.problems.evaluation import call_problem_constraint
 from homopt.records.artifacts import artifact_root
 from homopt.solvers import ConvexSolver, solve_exact_result
-from homopt.utils import cast_tensors_to_dtype
+from homopt.utils import atomic_save_numpy, cast_tensors_to_dtype, stable_fingerprint
 
 
 def build_convex_problem_config(
@@ -84,9 +82,11 @@ def build_convex_hom_map(
     x_origin,
     smooth=False,
     hom_p_norm=2,
-    hom_map_explicit_gradient_rule="polynomial",
+    hom_map_smooth_scope="all",
     hom_map_smooth_tie_tol=1e-7,
     hom_map_smooth_temperature=1e-4,
+    general_bisection_epsilon=None,
+    general_bisection_max_iterations=None,
 ):
     return cast_tensors_to_dtype(
         GaugeMap(
@@ -94,28 +94,59 @@ def build_convex_hom_map(
             p_norm=hom_p_norm,
             x_origin=x_origin,
             smooth=smooth,
-            explicit_gradient_rule=hom_map_explicit_gradient_rule,
+            smooth_scope=hom_map_smooth_scope,
             smooth_tie_tol=hom_map_smooth_tie_tol,
             smooth_temperature=hom_map_smooth_temperature,
+            general_bisection_epsilon=general_bisection_epsilon,
+            general_bisection_max_iterations=general_bisection_max_iterations,
         ).to_device(runtime_device),
         runtime_dtype,
     )
 
 
+def build_convex_hom_map_from_config(
+    problem,
+    *,
+    runtime_device,
+    runtime_dtype,
+    x_origin,
+    mapping_config,
+):
+    """Build one Convex GaugeMap from its materialized method-owned config."""
+
+    config = dict(mapping_config)
+    return build_convex_hom_map(
+        problem,
+        runtime_device=runtime_device,
+        runtime_dtype=runtime_dtype,
+        x_origin=x_origin,
+        smooth=config["smooth"],
+        hom_p_norm=config["hom_p_norm"],
+        hom_map_smooth_scope=config["hom_map_smooth_scope"],
+        hom_map_smooth_tie_tol=config["hom_map_smooth_tie_tol"],
+        hom_map_smooth_temperature=config["hom_map_smooth_temperature"],
+        general_bisection_epsilon=config["general_bisection_epsilon"],
+        general_bisection_max_iterations=config["general_bisection_max_iterations"],
+    )
+
+
 def normalize_hom_origin_constraints(value):
-    aliases = {
-        "full": "full",
-        "all": "full",
-        "eq": "full",
-        "equality": "full",
-        "ineq": "ineq",
-        "inequality": "ineq",
-        "inequalities": "ineq",
-    }
     key = str(value).lower()
-    if key not in aliases:
+    if key not in {"full", "ineq"}:
         raise ValueError("hom_origin_constraints must be one of: 'full', 'ineq'.")
-    return aliases[key]
+    return key
+
+
+def normalize_hom_origin_ip_mode(value):
+    """Validate the exact reference-origin solver route used by a benchmark."""
+
+    key = str(value).lower()
+    if key not in {"ip", "central_ip", "geometric_central_ip"}:
+        raise ValueError(
+            "hom_origin_ip_mode must be one of: 'ip', 'central_ip', "
+            "'geometric_central_ip'."
+        )
+    return key
 
 
 def _origin_equality_violation(problem, x_origin):
@@ -125,70 +156,11 @@ def _origin_equality_violation(problem, x_origin):
     return float(problem.eq_constraint_x(x_tensor).abs().max().detach().cpu().item())
 
 
-def _project_to_equalities(problem, x):
-    if getattr(problem, "n_eq", 0) <= 0 or getattr(problem, "A_eq", None) is None:
-        return x
-    residual = x @ problem.A_eq.T - problem.b_eq
-    gram_inv = torch.linalg.pinv(problem.A_eq @ problem.A_eq.T)
-    return x - residual @ gram_inv @ problem.A_eq
-
-
-def _approximate_chebyshev_origin(
-    problem,
-    *,
-    include_equality=False,
-    iterations=200,
-    learning_rate=5e-2,
-    temperature=1e-2,
-):
-    """Approximate an interior origin when a central-point solver is unavailable."""
-
-    device = getattr(problem, "device", torch.device("cpu"))
-    dtype = getattr(problem.Q, "dtype", torch.float32)
-    lower = problem.L.to(device=device, dtype=dtype).view(1, -1)
-    upper = problem.U.to(device=device, dtype=dtype).view(1, -1)
-    x = (0.5 * (lower + upper)).detach()
-    if include_equality:
-        x = _project_to_equalities(problem, x).clamp(lower, upper)
-    x_var = x.clone().detach().requires_grad_(True)
-    optimizer = torch.optim.Adam([x_var], lr=float(learning_rate))
-    best_x = x_var.detach().clone()
-    best_score = float("inf")
-    temp = float(max(temperature, 1e-8))
-
-    for _ in range(int(max(iterations, 1))):
-        optimizer.zero_grad()
-        ineq_residual = call_problem_constraint(problem, x_var, include_equalities=False, clip=False)
-        loss = temp * torch.logsumexp(ineq_residual / temp, dim=1).mean()
-        if include_equality and getattr(problem, "n_eq", 0) > 0:
-            eq_residual = problem.eq_constraint_x(x_var)
-            loss = loss + 100.0 * torch.mean(eq_residual * eq_residual)
-        loss.backward()
-        optimizer.step()
-        with torch.no_grad():
-            x_var.clamp_(lower, upper)
-            if include_equality:
-                x_var.copy_(_project_to_equalities(problem, x_var).clamp(lower, upper))
-            score = float(
-                call_problem_constraint(problem, x_var, include_equalities=False, clip=False)
-                .max()
-                .detach()
-                .cpu()
-                .item()
-            )
-            if include_equality and getattr(problem, "n_eq", 0) > 0:
-                score += float(problem.eq_constraint_x(x_var).abs().max().detach().cpu().item())
-            if score < best_score:
-                best_score = score
-                best_x = x_var.detach().clone()
-
-    return best_x.view(-1).detach().cpu().numpy()
-
-
 # Solver request controls are part of the cache key below, so older entries
 # naturally miss rather than being reused under the new provenance contract.
 _CONVEX_REFERENCE_CACHE_VERSION = 1
 _CONVEX_REFERENCE_CACHE_FILENAME = "convex_reference_context_cache.npy"
+_OPT_REFERENCE_FEASIBILITY_TOL = 1e-5
 _CVXPY_BACKEND_LABELS = {
     "CLARABEL",
     "CVXOPT",
@@ -263,17 +235,31 @@ def _reference_solver_provenance(result, *, reference_solver):
 
 
 def _require_reference_solution(result, *, solve_type, reference_solver):
-    """Fail at the reference boundary instead of continuing with ``None``."""
+    """Only use a confirmed, feasible optimum to compute an objective gap."""
 
-    status = result.get("status") if isinstance(result, dict) else None
-    solution = result.get("solution") if isinstance(result, dict) else None
-    if solution is not None and status not in {"error", "failed"}:
+    result = result if isinstance(result, dict) else {}
+    extras = result.get("extras") or {}
+    status = extras.get("cvxpy_status") or result.get("status")
+    solution = result.get("solution")
+    reason = None
+    if solution is None or not np.isfinite(solution).all():
+        reason = "No finite decision was returned."
+    elif status in {"error", "failed"}:
+        reason = f"Solver status was {status!r}."
+    elif solve_type == "opt":
+        objective = result.get("objective")
+        violation = result.get("violation")
+        if status != "optimal":
+            reason = f"Expected solver status 'optimal', got {status!r}."
+        elif objective is None or not np.isfinite(objective):
+            reason = "No finite objective was returned."
+        elif violation is None or not np.isfinite(violation) or violation > _OPT_REFERENCE_FEASIBILITY_TOL:
+            reason = f"Expected full constraint violation ≤ {_OPT_REFERENCE_FEASIBILITY_TOL:g}, got {violation!r}."
+    if reason is None:
         return result
-    extras = result.get("extras") if isinstance(result, dict) else None
-    extras = extras if isinstance(extras, dict) else {}
     requested = extras.get("solver_requested") or _reference_solver_request_label(reference_solver)
     detail = extras.get("error")
-    message = f"Convex reference solve {solve_type!r} failed for solver request {requested!r}."
+    message = f"Convex reference solve {solve_type!r} failed for solver request {requested!r}. {reason}"
     if detail:
         message = f"{message} Backend error: {detail}"
     raise RuntimeError(message)
@@ -292,28 +278,6 @@ def resolve_convex_reference_label(reference_label, solver_provenance):
     return label
 
 
-def _hash_reference_value(hasher, value):
-    if value is None:
-        hasher.update(b"<none>")
-    elif torch.is_tensor(value):
-        _hash_reference_value(hasher, value.detach().cpu().numpy())
-    elif isinstance(value, np.ndarray):
-        array = np.ascontiguousarray(value)
-        hasher.update(f"array:{array.shape}:{array.dtype}".encode("utf-8"))
-        hasher.update(array.tobytes())
-    elif isinstance(value, dict):
-        hasher.update(b"dict")
-        for key in sorted(value):
-            hasher.update(str(key).encode("utf-8"))
-            _hash_reference_value(hasher, value[key])
-    elif isinstance(value, (list, tuple)):
-        hasher.update(f"seq:{len(value)}".encode("utf-8"))
-        for item in value:
-            _hash_reference_value(hasher, item)
-    else:
-        hasher.update(repr(value).encode("utf-8"))
-
-
 def _reference_cache_key(
     problem,
     *,
@@ -327,12 +291,10 @@ def _reference_cache_key(
     reference_solver_time_limit_sec,
     reference_solver_verbose,
 ):
-    hasher = hashlib.sha256()
-    hasher.update(f"version:{_CONVEX_REFERENCE_CACHE_VERSION}".encode("utf-8"))
-    _hash_reference_value(hasher, getattr(problem, "prob_para", {}))
-    _hash_reference_value(
-        hasher,
+    return stable_fingerprint(
         {
+            "version": _CONVEX_REFERENCE_CACHE_VERSION,
+            "problem": getattr(problem, "prob_para", {}),
             "ip_mode": str(ip_mode),
             "ip_eps": float(ip_eps),
             "hom_origin_constraints": str(hom_origin_constraints),
@@ -342,9 +304,9 @@ def _reference_cache_key(
             "reference_solver_options": reference_solver_options,
             "reference_solver_time_limit_sec": reference_solver_time_limit_sec,
             "reference_solver_verbose": bool(reference_solver_verbose),
-        },
+            "opt_reference": {"status": "optimal", "feasibility_tol": _OPT_REFERENCE_FEASIBILITY_TOL},
+        }
     )
-    return hasher.hexdigest()
 
 
 def _reference_cache_path(output_dir):
@@ -385,10 +347,7 @@ def _save_reference_cache(cache_path, cache_key, payload):
         if not isinstance(cache.get("entries"), dict):
             raise ValueError(f"Invalid convex reference cache entries: {cache_path}")
     cache["entries"][cache_key] = copy.deepcopy(payload)
-    temporary = cache_path.with_suffix(cache_path.suffix + ".tmp")
-    with temporary.open("wb") as handle:
-        np.save(handle, cache, allow_pickle=True)
-    temporary.replace(cache_path)
+    atomic_save_numpy(cache_path, cache, allow_pickle=True)
 
 
 def _cache_payload(
@@ -428,13 +387,6 @@ def _cache_payload(
 def prepare_convex_reference_context(
     problem,
     *,
-    runtime_device,
-    runtime_dtype,
-    hom_p_norm=2,
-    smooth=False,
-    hom_map_explicit_gradient_rule="polynomial",
-    hom_map_smooth_tie_tol=1e-7,
-    hom_map_smooth_temperature=1e-4,
     need_opt=True,
     ip_mode="ip",
     ip_eps=1e-3,
@@ -447,8 +399,10 @@ def prepare_convex_reference_context(
     reference_label=None,
     output_dir=None,
     cache_reference=True,
+    reference_cache_path=None,
 ):
     hom_origin_constraints = normalize_hom_origin_constraints(hom_origin_constraints)
+    ip_mode = normalize_hom_origin_ip_mode(ip_mode)
     include_equality = hom_origin_constraints == "full"
     reference_solver = normalize_convex_reference_solver(reference_solver)
     reference_solver_options = (
@@ -461,7 +415,13 @@ def prepare_convex_reference_context(
         reference_solver_verbose=reference_solver_verbose,
     )
     solver = ConvexSolver(problem.prob_para)
-    cache_path = _reference_cache_path(output_dir) if cache_reference else None
+    cache_path = None
+    if cache_reference:
+        cache_path = (
+            Path(reference_cache_path)
+            if reference_cache_path is not None
+            else _reference_cache_path(output_dir)
+        )
     cache_key = _reference_cache_key(
         problem,
         ip_mode=ip_mode,
@@ -558,13 +518,7 @@ def prepare_convex_reference_context(
             reference_solver=reference_solver,
         )
         cached_ip_solver_time, cache_dirty = ip_solver_time, True
-    elif str(ip_mode).lower() in {"chebyshev", "chebyshev_approx", "approx_chebyshev"}:
-        start = perf_counter()
-        x_origin = _approximate_chebyshev_origin(problem, include_equality=include_equality)
-        ip_solver_time = perf_counter() - start
-        origin_method = "chebyshev_approx"
-        cached_ip_solver_time, cache_dirty = ip_solver_time, True
-    else:
+    else:  # ``ip_mode`` is validated above.
         result = solve_exact_result(
             solver,
             "ip",
@@ -607,17 +561,6 @@ def prepare_convex_reference_context(
         )
         _save_reference_cache(cache_path, cache_key, next_payload)
 
-    hom_map = build_convex_hom_map(
-        problem,
-        runtime_device=runtime_device,
-        runtime_dtype=runtime_dtype,
-        x_origin=x_origin,
-        smooth=smooth,
-        hom_p_norm=hom_p_norm,
-        hom_map_explicit_gradient_rule=hom_map_explicit_gradient_rule,
-        hom_map_smooth_tie_tol=hom_map_smooth_tie_tol,
-        hom_map_smooth_temperature=hom_map_smooth_temperature,
-    )
     reference_label_effective = resolve_convex_reference_label(
         reference_label,
         opt_solver_provenance,
@@ -632,7 +575,6 @@ def prepare_convex_reference_context(
         "origin_method": origin_method,
         "hom_origin_constraints": hom_origin_constraints,
         "x_origin_eq_violation": _origin_equality_violation(problem, x_origin),
-        "hom_map": hom_map,
         "reference_cache_hit": cache_hit,
         "reference_cache_path": str(cache_path) if cache_path is not None and cache_path.exists() else None,
         "reference_cache_key": cache_key,
@@ -645,6 +587,8 @@ def prepare_convex_reference_context(
         "reference_solver_used": (opt_solver_provenance or {}).get("solver_used"),
         "reference_solver_attempts": (opt_solver_provenance or {}).get("solver_attempts"),
         "reference_solver_fallback_used": (opt_solver_provenance or {}).get("solver_fallback_used"),
+        "reference_solver_status": (opt_solver_provenance or {}).get("solve_status"),
+        "reference_solver_feasibility_tol": _OPT_REFERENCE_FEASIBILITY_TOL if need_opt else None,
         "reference_solver_provenance": opt_solver_provenance,
         "reference_origin_solver_provenance": origin_solver_provenance,
     }
@@ -652,10 +596,12 @@ def prepare_convex_reference_context(
 
 __all__ = [
     "build_convex_hom_map",
+    "build_convex_hom_map_from_config",
     "build_convex_problem",
     "build_convex_problem_config",
     "normalize_convex_problem_type",
     "normalize_convex_reference_solver",
+    "normalize_hom_origin_ip_mode",
     "normalize_hom_origin_constraints",
     "prepare_convex_reference_context",
     "resolve_convex_reference_label",

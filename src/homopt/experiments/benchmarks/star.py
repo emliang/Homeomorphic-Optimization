@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import numpy as np
 import torch
 import warnings
@@ -9,8 +10,12 @@ from time import perf_counter
 
 from homopt.records.artifacts import (
     build_benchmark_payload,
+    build_visualize_only_benchmark_payload,
+    load_incremental_comparison_manifest,
     load_visualize_only_comparison_artifacts,
+    read_method_mapping_configs,
     save_incremental_comparison_artifacts,
+    validate_incremental_comparison_artifacts,
 )
 from homopt.experiments.common.config import (
     apply_config_groups,
@@ -18,19 +23,242 @@ from homopt.experiments.common.config import (
     merged,
     normalize_single_common_config,
     reject_algorithm_iteration_budget_keys,
+    resolve_method_owned_mapping_config_groups,
 )
 from homopt.experiments.common.convex_reference import resolve_convex_reference_label
-from homopt.experiments.common.run_records import ensure_record_violation_split, summarize_run_record
+from homopt.experiments.common.run_records import summarize_run_record
 from homopt.experiments.common.runtime import resolve_runtime
 from homopt.experiments.common.single_problem import _ineq_algorithm_params
 from homopt.mappings import GaugeMap, PolyStarMap
 from homopt.mappings.star import StarMap
 from homopt.optim import run_algorithm
+from homopt.optim.registry import requires_hom_map
 from homopt.problems import ConvexOpt, PolyStarOpt, ToyStarOpt, create_test_problem
 from homopt.solvers import ConvexSolver
 from homopt.solvers.pyomo import PYOMO_AVAILABLE, PYOMO_NLP_SOLVER, SolverStatus, TerminationCondition, pyo
 from homopt.utils import cast_tensors_to_dtype, set_global_seed
 from homopt.viz import save_convex_2d_visualizations
+
+
+_POLY_STAR_MAPPING_ALGORITHMS = frozenset({"RD", "Hom-PGD"})
+_POLY_STAR_BASE_MAPPING_CONFIG_KEYS = frozenset({"hom_p_norm"})
+_POLY_STAR_GAUGE_MAPPING_CONFIG_KEYS = _POLY_STAR_BASE_MAPPING_CONFIG_KEYS | frozenset(
+    {"general_bisection_epsilon", "general_bisection_max_iterations"}
+)
+_POLY_STAR_MAPPING_CONFIG_SCHEMA = "poly_star_method_owned_mapping_v4"
+
+
+def _poly_star_mapping_config_keys(problem_type):
+    """Return only the map controls consumed by one toy problem family."""
+
+    if problem_type == "poly":
+        return _POLY_STAR_GAUGE_MAPPING_CONFIG_KEYS
+    return _POLY_STAR_BASE_MAPPING_CONFIG_KEYS
+
+
+def _poly_star_mapping_defaults(*, problem_type, convergence_threshold):
+    """Return complete, method-owned settings for one toy-map family."""
+
+    defaults = {"hom_p_norm": 2}
+    if problem_type == "poly":
+        # Preserve the historical registry behavior, but materialize the
+        # GaugeMap bisection controls in each method's own configuration.
+        defaults.update(
+            {
+                "general_bisection_epsilon": convergence_threshold,
+                "general_bisection_max_iterations": 60,
+            }
+        )
+    return defaults
+
+
+def _normalize_poly_star_context_mapping_config(*, problem_type, mapping_config):
+    """Resolve one context map's supported settings without an algorithm wrapper."""
+
+    problem_type = str(problem_type).lower()
+    if problem_type not in {"poly", "star", "poly_star"}:
+        raise ValueError("problem_type must be 'poly', 'star', or 'poly_star'.")
+    if mapping_config is not None and not isinstance(mapping_config, dict):
+        raise TypeError("mapping_config must be a mapping of toy-map settings.")
+    mapping_config = copy.deepcopy(dict(mapping_config or {}))
+    allowed_mapping_keys = _poly_star_mapping_config_keys(problem_type)
+    unsupported = sorted(set(mapping_config) - allowed_mapping_keys)
+    if unsupported:
+        raise ValueError(
+            f"Unsupported {problem_type!r} toy mapping_config keys: {unsupported}. "
+            f"Supported keys are {sorted(allowed_mapping_keys)}."
+        )
+    return {
+        **_poly_star_mapping_defaults(
+            problem_type=problem_type,
+            convergence_threshold=1e-6,
+        ),
+        **mapping_config,
+    }
+
+
+def _resolve_poly_star_mapping_config_groups(
+    *,
+    algorithms,
+    common_config,
+    algorithm_config,
+    mapping_config,
+    problem_type="star",
+):
+    """Resolve canonical, method-owned toy-map settings."""
+
+    problem_type = str(problem_type).lower()
+    if problem_type not in {"poly", "star", "poly_star"}:
+        raise ValueError("problem_type must be 'poly', 'star', or 'poly_star'.")
+    allowed_mapping_keys = _poly_star_mapping_config_keys(problem_type)
+    return resolve_method_owned_mapping_config_groups(
+        algorithms=algorithms,
+        common_config=common_config,
+        algorithm_config=algorithm_config,
+        mapping_config=mapping_config,
+        defaults=_poly_star_mapping_defaults(
+            problem_type=problem_type,
+            convergence_threshold=dict(common_config or {}).get("convergence_threshold", 1e-6),
+        ),
+        mapping_algorithms=_POLY_STAR_MAPPING_ALGORITHMS,
+        allowed_mapping_keys=allowed_mapping_keys,
+        family_name="poly/star",
+    )
+
+def _mapping_center_as_numpy(hom_map):
+    center = getattr(hom_map, "center", None)
+    if center is None:
+        raise ValueError("Toy map construction requires an explicit map center.")
+    if torch.is_tensor(center):
+        return center.detach().cpu().numpy()
+    return np.asarray(center, dtype=float)
+
+
+def _build_poly_star_hom_map(
+    problem,
+    *,
+    problem_type,
+    mapping_config,
+    runtime_device,
+    runtime_dtype,
+    template_hom_map=None,
+):
+    """Build an isolated map for one RD or Hom-PGD toy-method record."""
+
+    hom_p_norm = mapping_config["hom_p_norm"]
+    if problem_type == "star":
+        mapping = StarMap(problem, p_norm=hom_p_norm).to_device(runtime_device)
+    elif problem_type == "poly_star":
+        poly_map = GaugeMap(
+            problem.poly_problem,
+            p_norm=hom_p_norm,
+            x_origin=np.zeros(int(problem.nvar)),
+        ).to_device(runtime_device)
+        star_map = StarMap(problem.star_problem, p_norm=hom_p_norm).to_device(runtime_device)
+        mapping = PolyStarMap(poly_map, star_map, p_norm=hom_p_norm).to_device(runtime_device)
+    elif problem_type == "poly":
+        if template_hom_map is None:
+            x_origin = ConvexSolver(problem.prob_para).solve("central_ip")
+        else:
+            x_origin = _mapping_center_as_numpy(template_hom_map)
+        mapping = GaugeMap(
+            problem,
+            p_norm=hom_p_norm,
+            x_origin=x_origin,
+            general_bisection_epsilon=mapping_config["general_bisection_epsilon"],
+            general_bisection_max_iterations=mapping_config["general_bisection_max_iterations"],
+        ).to_device(runtime_device)
+    else:
+        raise ValueError(f"Unsupported poly/star problem type: {problem_type!r}.")
+    return cast_tensors_to_dtype(mapping, runtime_dtype)
+
+
+def _initialization_mapping_algorithm(algorithms):
+    """Preserve the historical Hom-PGD source when a shared random start is needed."""
+
+    if "Hom-PGD" in algorithms:
+        return "Hom-PGD"
+    if "RD" in algorithms:
+        return "RD"
+    return None
+
+
+def _poly_star_initialization_identity(
+    *,
+    initial_point_mode,
+    mapping_algorithm,
+    mapping_config,
+    seed,
+):
+    """Describe only the shared start state that can change a comparison."""
+
+    mode = str(initial_point_mode or "gauge_center").lower()
+    if mode not in {"gauge_center", "random"}:
+        raise ValueError("initial_point_mode must be 'gauge_center' or 'random'.")
+    identity = {"mode": mode}
+    if mode == "random":
+        # A map change is a per-method revision for a fixed gauge-center start,
+        # but it changes the shared x-space start under random initialization.
+        # The map owner is therefore part of the shared identity only here.
+        # In gauge-center mode every supported map has the same origin, so
+        # selecting a different map-dependent method must not prevent a safe
+        # partial revision of an existing comparison directory.
+        identity["mapping_algorithm"] = mapping_algorithm or "default"
+        identity["seed"] = int(seed)
+        identity["mapping_config"] = copy.deepcopy(mapping_config)
+    return identity
+
+
+def _active_poly_star_algorithm_config(params, algorithm):
+    """Materialize the exact optimizer and map settings for one toy record."""
+
+    config = {"optimizer": copy.deepcopy(params[algorithm])}
+    if algorithm in _POLY_STAR_MAPPING_ALGORITHMS:
+        config["mapping"] = copy.deepcopy(params["mapping_config"][algorithm])
+    return config
+
+
+def _build_active_poly_star_maps(
+    problem,
+    *,
+    problem_type,
+    mapping_configs,
+    runtime_device,
+    runtime_dtype,
+    template_hom_map,
+):
+    """Construct one independent map for every active provenance entry."""
+
+    return {
+        algorithm: _build_poly_star_hom_map(
+            problem,
+            problem_type=problem_type,
+            mapping_config=mapping_config,
+            runtime_device=runtime_device,
+            runtime_dtype=runtime_dtype,
+            template_hom_map=template_hom_map,
+        )
+        for algorithm, mapping_config in mapping_configs.items()
+    }
+
+
+def _select_poly_star_visualization_map(records, hom_maps, mapping_configs):
+    """Return a z-space map only when every plotted z trace shares one map."""
+
+    z_space_algorithms = [
+        algorithm
+        for algorithm, record in records.items()
+        if algorithm in hom_maps
+        and np.asarray(record.get("z_traj", []), dtype=float).size
+    ]
+    if not z_space_algorithms:
+        return None
+    first_algorithm = z_space_algorithms[0]
+    first_config = mapping_configs[first_algorithm]
+    if any(mapping_configs[algorithm] != first_config for algorithm in z_space_algorithms[1:]):
+        # One landscape cannot correctly represent differently configured maps.
+        return None
+    return hom_maps[first_algorithm]
 
 
 def _origin_polytope_config(poly_config, *, seed):
@@ -349,12 +577,14 @@ def build_poly_star_toy_context(
     seed=2025,
     device=None,
     dtype=None,
-    hom_p_norm=2,
+    mapping_config=None,
 ):
     """Construct a two-dimensional toy problem and its matching homeomorphic map.
 
     This is the shared construction boundary for runnable toy benchmarks and
-    tutorials.  It intentionally does not choose or run a reference solver.
+    tutorials. ``mapping_config`` uses the same type-specific map controls as
+    :func:`poly_star_benchmark`; it intentionally does not choose or run a
+    reference solver.
     """
 
     set_global_seed(seed)
@@ -362,6 +592,11 @@ def build_poly_star_toy_context(
     problem_type = str(problem_type).lower()
     if problem_type not in {"poly", "star", "poly_star"}:
         raise ValueError("problem_type must be 'poly', 'star', or 'poly_star'")
+    mapping_config = _normalize_poly_star_context_mapping_config(
+        problem_type=problem_type,
+        mapping_config=mapping_config,
+    )
+    hom_p_norm = mapping_config["hom_p_norm"]
 
     if problem_type == "star":
         problem = cast_tensors_to_dtype(
@@ -407,7 +642,13 @@ def build_poly_star_toy_context(
         problem = cast_tensors_to_dtype(ConvexOpt(config).to_device(runtime_device), runtime_dtype)
         x_origin = ConvexSolver(problem.prob_para).solve("central_ip")
         hom_map = cast_tensors_to_dtype(
-            GaugeMap(problem, p_norm=hom_p_norm, x_origin=x_origin).to_device(runtime_device),
+            GaugeMap(
+                problem,
+                p_norm=hom_p_norm,
+                x_origin=x_origin,
+                general_bisection_epsilon=mapping_config["general_bisection_epsilon"],
+                general_bisection_max_iterations=mapping_config["general_bisection_max_iterations"],
+            ).to_device(runtime_device),
             runtime_dtype,
         )
     return problem, hom_map
@@ -462,6 +703,7 @@ def poly_star_benchmark(
     algorithms=None,
     common_config=None,
     algorithm_config=None,
+    mapping_config=None,
     alpha=0.3,
     num_star=4,
     problem_type="star",
@@ -499,8 +741,16 @@ def poly_star_benchmark(
     if problem_type not in {"poly", "star", "poly_star"}:
         raise ValueError("problem_type must be 'poly', 'star', or 'poly_star'")
     algorithms = list(algorithms or ["Hom-PGD"])
-    effective_common_config = normalize_single_common_config(
+    runtime_device, runtime_dtype = resolve_runtime(device, dtype, default_device="cpu")
+    mapping_resolution = _resolve_poly_star_mapping_config_groups(
+        algorithms=algorithms,
         common_config=common_config,
+        algorithm_config=algorithm_config,
+        mapping_config=mapping_config,
+        problem_type=problem_type,
+    )
+    effective_common_config = normalize_single_common_config(
+        common_config=mapping_resolution["common_config"],
     )
     params = _ineq_algorithm_params(
         seed,
@@ -514,34 +764,93 @@ def poly_star_benchmark(
     )
     params = apply_config_groups(
         params,
-        algorithm_config=algorithm_config,
+        algorithm_config=mapping_resolution["algorithm_config"],
     )
+    params["mapping_config"] = mapping_resolution["mapping_config"]
     effective_max_iterations = int(params["common"]["max_iterations"])
     params = enforce_alm_outer_iteration_budget(params, max_iterations=effective_max_iterations)
-    hom_p_norm = params.get("Hom-PGD", {}).get("hom_p_norm", 2)
-    problem, hom_map = build_poly_star_toy_context(
+    initialization_mapping_algorithm = _initialization_mapping_algorithm(algorithms)
+    initialization_mapping_config = copy.deepcopy(
+        params["mapping_config"].get(
+            initialization_mapping_algorithm,
+            _poly_star_mapping_defaults(
+                problem_type=problem_type,
+                convergence_threshold=params["common"]["convergence_threshold"],
+            ),
+        )
+    )
+    run_identity = {
+        "config_schema": _POLY_STAR_MAPPING_CONFIG_SCHEMA,
+        "benchmark": "poly_star_benchmark",
+        "problem": {
+            "type": problem_type,
+            "alpha": alpha,
+            "num_star": num_star,
+            "poly_config": poly_config,
+            "seed": seed,
+        },
+        "common_config": params["common"],
+        "runtime": {"device": str(runtime_device), "dtype": str(runtime_dtype)},
+        "initialization": _poly_star_initialization_identity(
+            initial_point_mode=params["common"].get("initial_point_mode", "gauge_center"),
+            mapping_algorithm=initialization_mapping_algorithm,
+            mapping_config=initialization_mapping_config,
+            seed=seed,
+        ),
+        "reference": {
+            "solver": reference_solver,
+            "label": reference_label,
+            "grid_size": reference_grid_size,
+            "ipopt_solver": reference_ipopt_solver,
+            "ipopt_options": reference_ipopt_options,
+            "ipopt_num_starts": reference_ipopt_num_starts,
+        },
+    }
+    visual_state = None
+    if visualize_only:
+        visual_state = load_visualize_only_comparison_artifacts(
+            output_dir,
+            algorithms=algorithms,
+            expected_run_identity=run_identity,
+        )
+    else:
+        validate_incremental_comparison_artifacts(output_dir, run_identity=run_identity)
+    problem, initial_hom_map = build_poly_star_toy_context(
         alpha=alpha,
         num_star=num_star,
         problem_type=problem_type,
         poly_config=poly_config,
         seed=seed,
-        device=device,
-        dtype=dtype,
-        hom_p_norm=hom_p_norm,
+        device=runtime_device,
+        dtype=runtime_dtype,
+        mapping_config=initialization_mapping_config,
     )
+    hom_maps = _build_active_poly_star_maps(
+        problem,
+        problem_type=problem_type,
+        mapping_configs={
+            algorithm: params["mapping_config"][algorithm]
+            for algorithm in algorithms
+            if algorithm in _POLY_STAR_MAPPING_ALGORITHMS
+        },
+        runtime_device=runtime_device,
+        runtime_dtype=runtime_dtype,
+        template_hom_map=initial_hom_map,
+    )
+    if initialization_mapping_algorithm is not None:
+        # The initialization map is built once at the old construction
+        # boundary.  Reuse it only for its owner; every other method gets an
+        # independent map so post-run telemetry cannot leak across methods.
+        hom_maps[initialization_mapping_algorithm] = initial_hom_map
 
     reference = None
     reference_payload = {}
     init_point = None
-    existing_artifacts = {}
+    active_mapping_configs = {}
+    visualization_hom_map = None
     if visualize_only:
-        visual_state = load_visualize_only_comparison_artifacts(
-            output_dir,
-            algorithms=algorithms,
-        )
         records = visual_state["records"]
         summaries = visual_state["summaries"]
-        existing_artifacts = visual_state["artifacts"]
         previous_metrics = visual_state["metrics"]
         stored_metadata = dict(visual_state["manifest"].get("metadata", {}) or {})
         stored_reference_objective = previous_metrics.get(
@@ -556,6 +865,52 @@ def poly_star_benchmark(
                 ),
                 "reference_objective": stored_reference_objective,
             }
+        primary_summary = summaries[algorithms[0]]
+        previous_result = visual_state["previous_result"]
+        previous_objective = previous_result.get("objective")
+        if previous_objective is None:
+            previous_objective = primary_summary.get("final_objective")
+        previous_feasible = previous_result.get("feasible")
+        if previous_feasible is None:
+            final_violation = primary_summary.get("final_violation")
+            previous_feasible = final_violation is not None and final_violation <= 1e-5
+        replay_metrics = {
+            "nvar": int(problem.nvar),
+            "problem": f"toy_{problem_type}",
+            "seed": seed,
+            **reference_payload,
+            **previous_metrics,
+        }
+        previous_result = {
+            **previous_result,
+            "objective": previous_objective,
+            "feasible": previous_feasible,
+            "metrics": replay_metrics,
+        }
+        artifacts = visual_state["artifacts"]
+        try:
+            active_mapping_configs = read_method_mapping_configs(
+                visual_state["manifest"],
+                visual_state["stored_algorithms"],
+                mapping_algorithms=_POLY_STAR_MAPPING_ALGORITHMS,
+            )
+        except RuntimeError:
+            # Pre-schema records may be replayed for their x-space plots, but
+            # their z-space map cannot be inferred safely.
+            active_mapping_configs = {}
+        active_hom_maps = _build_active_poly_star_maps(
+            problem,
+            problem_type=problem_type,
+            mapping_configs=active_mapping_configs,
+            runtime_device=runtime_device,
+            runtime_dtype=runtime_dtype,
+            template_hom_map=initial_hom_map,
+        )
+        visualization_hom_map = _select_poly_star_visualization_map(
+            records,
+            active_hom_maps,
+            active_mapping_configs,
+        )
     else:
         reference = solve_poly_star_toy_reference(
             problem_type,
@@ -583,15 +938,15 @@ def poly_star_benchmark(
             }
         init_point = _resolve_toy_initial_point(
             problem,
-            hom_map,
+            initial_hom_map,
             params["common"].get("initial_point_mode", "gauge_center"),
             seed=seed,
         )
         records = {}
         summaries = {}
         for algorithm in algorithms:
+            hom_map = hom_maps.get(algorithm) if requires_hom_map(algorithm) else None
             result = run_algorithm(algorithm, problem, params, hom_map=hom_map, init_point=init_point)
-            ensure_record_violation_split(problem, result)
             records[algorithm] = result
             summaries[algorithm] = summarize_run_record(
                 result,
@@ -599,47 +954,72 @@ def poly_star_benchmark(
                 include_total_iter_time=True,
             )
 
-    artifacts, _, records, summaries = save_incremental_comparison_artifacts(
-        output_dir,
-        records=records,
-        summaries=summaries,
-        algorithm_order=algorithms,
-        run_identity={
-            "benchmark": "poly_star_benchmark",
-            "problem": {
-                "type": problem_type,
-                "alpha": alpha,
-                "num_star": num_star,
-                "poly_config": poly_config,
-                "seed": seed,
+        artifacts, _, records, summaries = save_incremental_comparison_artifacts(
+            output_dir,
+            records=records,
+            summaries=summaries,
+            algorithm_order=algorithms,
+            run_identity=run_identity,
+            algorithm_configs={
+                algorithm: _active_poly_star_algorithm_config(params, algorithm)
+                for algorithm in algorithms
             },
-            "common_config": params["common"],
-            "mapping": {"hom_p_norm": hom_p_norm},
-            "runtime": {"device": str(device), "dtype": str(dtype)},
-            "reference": {
-                "solver": reference_solver,
-                "label": reference_label,
-                "grid_size": reference_grid_size,
-                "ipopt_solver": reference_ipopt_solver,
-                "ipopt_options": reference_ipopt_options,
-                "ipopt_num_starts": reference_ipopt_num_starts,
+            manifest_metadata={
+                "config_schema": _POLY_STAR_MAPPING_CONFIG_SCHEMA,
+                "problem_family": f"toy_{problem_type}",
+                "reference_label": reference_payload.get("reference_label"),
+                "reference_objective": reference_payload.get("reference_objective"),
             },
-        },
-        manifest_metadata={
-            "problem_family": f"toy_{problem_type}",
-            "reference_label": reference_payload.get("reference_label"),
-            "reference_objective": reference_payload.get("reference_objective"),
-        },
-    )
-    artifacts = {**existing_artifacts, **artifacts}
-
+        )
+        active_algorithms = list(records)
+        if output_dir is None:
+            active_mapping_configs = {
+                algorithm: copy.deepcopy(params["mapping_config"][algorithm])
+                for algorithm in active_algorithms
+                if algorithm in _POLY_STAR_MAPPING_ALGORITHMS
+            }
+        else:
+            active_manifest = load_incremental_comparison_manifest(
+                output_dir,
+                expected_run_identity=run_identity,
+            )
+            active_mapping_configs = read_method_mapping_configs(
+                active_manifest,
+                active_algorithms,
+                mapping_algorithms=_POLY_STAR_MAPPING_ALGORITHMS,
+            )
+        active_hom_maps = {
+            algorithm: hom_maps[algorithm]
+            for algorithm in active_mapping_configs
+            if algorithm in hom_maps
+            and params["mapping_config"].get(algorithm) == active_mapping_configs[algorithm]
+        }
+        active_hom_maps.update(
+            _build_active_poly_star_maps(
+                problem,
+                problem_type=problem_type,
+                mapping_configs={
+                    algorithm: mapping
+                    for algorithm, mapping in active_mapping_configs.items()
+                    if algorithm not in active_hom_maps
+                },
+                runtime_device=runtime_device,
+                runtime_dtype=runtime_dtype,
+                template_hom_map=initial_hom_map,
+            )
+        )
+        visualization_hom_map = _select_poly_star_visualization_map(
+            records,
+            active_hom_maps,
+            active_mapping_configs,
+        )
     if visualize and output_dir is not None:
         viz_artifacts = save_convex_2d_visualizations(
             problem=problem,
             records=records,
-            algorithms=algorithms,
+            algorithms=list(records),
             output_dir=output_dir,
-            hom_map=hom_map,
+            hom_map=visualization_hom_map,
             payload=reference_payload,
             prefix=f"toy_{problem_type}",
             include_individual=True,
@@ -649,22 +1029,34 @@ def poly_star_benchmark(
         )
         artifacts = {**artifacts, **viz_artifacts}
 
-    primary = algorithms[0]
-    payload = build_benchmark_payload(
-        objective=summaries[primary]["final_objective"],
-        feasible=summaries[primary]["final_violation"] <= 1e-5,
-        artifacts=artifacts,
-        algorithms=list(records.keys()),
-        benchmarks=summaries,
-        **reference_payload,
-        nvar=int(problem.nvar),
-        problem=f"toy_{problem_type}",
-        seed=seed,
-    )
+    if visualize_only:
+        payload = build_visualize_only_benchmark_payload(
+            previous_result=previous_result,
+            summaries=summaries,
+            artifacts=artifacts,
+            requested_algorithms=algorithms,
+            algorithms=visual_state["stored_algorithms"],
+            results_key="benchmarks",
+        )
+    else:
+        primary = algorithms[0]
+        payload = build_benchmark_payload(
+            objective=summaries[primary]["final_objective"],
+            feasible=summaries[primary]["final_violation"] <= 1e-5,
+            artifacts=artifacts,
+            algorithms=list(records.keys()),
+            benchmarks=summaries,
+            mapping_configs=active_mapping_configs,
+            **reference_payload,
+            nvar=int(problem.nvar),
+            problem=f"toy_{problem_type}",
+            seed=seed,
+        )
     if return_context:
         return payload, {
             "problem": problem,
-            "hom_map": hom_map,
+            "hom_map": initial_hom_map,
+            "hom_maps": hom_maps,
             "reference": reference,
             "records": records,
             "summaries": summaries,

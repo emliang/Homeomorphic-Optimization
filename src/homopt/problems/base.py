@@ -1,59 +1,52 @@
-"""Base interfaces for optimization problems."""
+"""Problem contracts for fixed instances and parametric families.
+
+Fixed x-space problems and parametric families deliberately use separate base
+interfaces. Sampling and binding entrypoints live in
+:mod:`homopt.problems.binding`.
+"""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-import inspect
-from typing import Any
+from math import prod
 
 import torch
 
-from homopt.utils import cast_tensors_to_dtype, move_tensors_to_device
+from homopt.utils import cast_tensors_to_dtype, move_tensors_to_device, resolve_torch_dtype
+from .evaluation import (
+    call_problem_constraint,
+    is_fixed_problem_feasible,
+    is_parametric_problem_feasible,
+)
+from .instances import (
+    ProblemInstance,
+    coerce_problem_instance_batch as _coerce_problem_instance_batch,
+    problem_family_identity as _problem_family_identity,
+)
 
 
-@dataclass
-class ProblemInstance:
-    """One concrete optimization instance inside a sampled problem family."""
+class _RuntimeConfigurableProblem:
+    """Shared runtime entrypoint for fixed problems and parametric families."""
 
-    family: str
-    instance_id: int
-    input_data: Any
-    objective_data: Any = None
-    metadata: dict = field(default_factory=dict)
+    def with_runtime(self, device=None, dtype=None):
+        _set_problem_runtime(self, device=device, dtype=dtype)
+        return self
 
 
-@dataclass
-class ProblemInstanceBatch:
-    """Batch of problem-instance input parameters and optional objective data."""
+class BaseProblem(_RuntimeConfigurableProblem, ABC):
+    """Fixed x-space problem contract.
 
-    family: str
-    inputs: Any
-    objectives: Any = None
-    n_instances: int = 1
-    metadata: dict = field(default_factory=dict)
-
-    def __len__(self):
-        return int(self.n_instances)
-
-    def get_instance(self, index):
-        return ProblemInstance(
-            family=self.family,
-            instance_id=int(index),
-            input_data=_index_instance_payload(self.inputs, index),
-            objective_data=_index_instance_payload(self.objectives, index),
-            metadata=dict(self.metadata),
-        )
-
-
-class BaseProblem(ABC):
-    """Unified interface for deterministic optimization problems."""
+    The legacy name is retained for public compatibility.  A fixed problem does
+    not sample or bind instances; callers that need a parametric route must use
+    :class:`FixedProblemParametricAdapter` explicitly.
+    """
 
     nvar: int
     n_constraints: int | None = None
     name: str = "problem"
     has_eq: bool = False
     is_parametric: bool = False
+    is_bound_instance: bool = False
 
     @abstractmethod
     def objective_x(self, x):
@@ -61,51 +54,87 @@ class BaseProblem(ABC):
 
     @abstractmethod
     def constraint_x(self, x, clip=True):
-        """Return constraint violation(s) at x."""
+        """Return signed fixed-problem constraint residual(s) at ``x``.
+
+        When a problem declares ``ineq_cons`` and/or ``eq_cons``, a call that
+        includes equalities must return every declared residual at those column
+        indices.  The shared optimizer/report evaluator applies ``relu`` to
+        inequality columns and ``abs`` to equality columns; it does not repair
+        or infer a missing equality block from a second problem method.
+        """
+
+    def lagrangian_constraint_x(self, x, clip=True, eq_cons=None):
+        """Return the residual optimized by ALM-family methods.
+
+        Most fixed problems optimize their canonical constraint directly.  A
+        problem with a non-differentiable evaluation constraint may override
+        this hook with a named smooth or subdifferentiable surrogate; ALM then
+        uses that same channel for its primal, dual, penalty, and stopping
+        operations while ``constraint_x`` remains the final evaluation metric.
+        The surrogate must preserve the declared fixed residual layout so the
+        shared violation splitter can record its telemetry unambiguously.
+        """
+
+        return call_problem_constraint(
+            self,
+            x,
+            include_equalities=True if eq_cons is None else bool(eq_cons),
+            clip=clip,
+        )
+
+    def resolve_lagrangian_constraint(self, params):
+        """Choose this run's ALM residual channel without mutating the problem.
+
+        Subclasses with several valid differentiable surrogates may override
+        this hook and inspect ``params``.  The returned mapping is consumed by
+        ALM-family optimizers and keeps a per-run selection from leaking into
+        another baseline sharing the same bound problem instance.
+        """
+
+        del params
+        return {
+            "residual_fn": self.lagrangian_constraint_x,
+            "name": str(getattr(self, "lagrangian_constraint_surrogate", "canonical_constraint_v1")),
+            "metadata": {},
+        }
 
     def objective(self, x):
-        """Convenience wrapper around objective_x."""
         return self.objective_x(x)
 
+    def instance_identity_payload(self):
+        """Describe this fixed problem's mathematical data for explicit adaptation.
+
+        Fixed optimization does not require an identity payload. A problem
+        exposed through ``FixedProblemParametricAdapter`` must implement this
+        hook with its objective and constraint data, excluding runtime caches.
+        Subclasses that add mathematical data must extend the inherited payload.
+        """
+
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement instance_identity_payload() "
+            "before it can be used with FixedProblemParametricAdapter."
+        )
+
     def project(self, x):
-        """Optional projection hook used by projection-based optimizers."""
         return x
 
-    def sample_instances(self, n_samples, seed=2025, **kwargs):
-        """Optional parametric instance sampler."""
-        del kwargs
-        raise NotImplementedError(f"{type(self).__name__} does not implement sample_instances().")
-
-    def sample_instance_batch(self, n_instances=1, seed=2025, **kwargs):
-        del n_instances, seed, kwargs
-        return _make_singleton_instance_batch(getattr(self, "name", type(self).__name__))
-
-    def bind_instance(self, instance):
-        """Bind a sampled instance payload to a concrete deterministic problem view."""
-        del instance
-        return self
-
-    def with_runtime(self, device=None, dtype=None):
-        """Unified runtime setter for device and dtype."""
-        if device is not None:
-            if hasattr(self, "to_device"):
-                self.to_device(device)
-            else:
-                move_tensors_to_device(self, device)
-        if dtype is not None:
-            if hasattr(self, "to_dtype"):
-                self.to_dtype(dtype)
-            else:
-                cast_tensors_to_dtype(self, dtype)
-        return self
-
     def is_feasible(self, x, tol=1e-6):
-        cons = self.constraint_x(x, clip=False)
-        return cons.max() <= tol
+        return is_fixed_problem_feasible(self, x, tol=tol)
 
 
-class ParametricProblemBase(ABC):
-    """Unified interface for parametric families with contract `(input_params, y)`."""
+class BoundProblemBase(BaseProblem):
+    """A fixed x-space view obtained by binding one family instance."""
+
+    is_parametric = False
+    is_bound_instance = True
+
+    def __init__(self, *, source_family, instance_id=None):
+        self.source_family = str(source_family)
+        self.instance_id = None if instance_id is None else int(instance_id)
+
+
+class ParametricProblemBase(_RuntimeConfigurableProblem, ABC):
+    """Family contract for batched `(input_params, decision)` learning routes."""
 
     nvar: int
     n_constraints: int | None = None
@@ -113,73 +142,152 @@ class ParametricProblemBase(ABC):
     has_eq: bool = False
     is_parametric: bool = True
 
+    def instance_identity_payload(self):
+        """Return immutable family configuration used for instance provenance."""
+
+        payload = {
+            "implementation": f"{type(self).__module__}.{type(self).__qualname__}",
+            "name": str(getattr(self, "name", type(self).__name__)),
+            "nvar": int(getattr(self, "nvar", 0)),
+            "n_constraints": getattr(self, "n_constraints", None),
+        }
+        for attribute in (
+            "config",
+            "problem_args",
+            "base_config",
+            "seed",
+            "dataset_path",
+            "A",
+            "L",
+            "U",
+            "input_lower",
+            "input_upper",
+        ):
+            if hasattr(self, attribute):
+                payload[attribute] = getattr(self, attribute)
+        return payload
+
+    @property
+    def family_identity(self):
+        return _problem_family_identity(self)
+
     @abstractmethod
-    def objective_xy(self, input_params, y):
-        """Return objective value(s) for instance input parameters and candidate decision y."""
+    def objective_xy(self, input_params, y, objective_batch=None):
+        """Return objective values for a batch of inputs and decisions."""
 
     @abstractmethod
     def constraint_residual_xy(self, input_params, y, clip=True):
-        """Return constraint residual(s) for instance input parameters and candidate decision y."""
+        """Return constraint residuals for a batch of inputs and decisions."""
 
     def project_xy(self, input_params, y):
-        """Optional projection/refinement hook for learning routes."""
         del input_params
         return y
+
+    def _as_batch_tensor(self, value):
+        """Normalize parametric inputs to this family's runtime and batch shape."""
+
+        if not torch.is_tensor(value):
+            value = torch.as_tensor(
+                value,
+                device=self.device,
+                dtype=self.dtype,
+            )
+        else:
+            value = value.to(device=self.device)
+            if value.is_floating_point():
+                value = value.to(dtype=self.dtype)
+        return value.unsqueeze(0) if value.ndim == 1 else value
 
     def sample_instances(self, n_samples, seed=2025, **kwargs):
         del kwargs
         raise NotImplementedError(f"{type(self).__name__} does not implement sample_instances().")
 
+    def conditioning_layout(self, input_params):
+        """Describe the raw tensor layout consumed by conditional learning models.
+
+        The family owns the meaning and shape of one sampled input.  Learning
+        models may choose to flatten that input (for an MLP) or retain its last
+        feature axis (for structured encoders such as PI or Mix), but must not
+        infer a QCQP-specific layout from ad-hoc attributes such as ``n_qua``
+        and ``npara``.  Families with non-tensor or more structured inputs can
+        override this method with an equally explicit layout.
+        """
+
+        if not torch.is_tensor(input_params):
+            raise TypeError(
+                f"{type(self).__name__}.conditioning_layout() requires a batched tensor input; "
+                "override it for a non-tensor parametric input representation."
+            )
+        if input_params.ndim < 1:
+            raise ValueError(
+                "conditioning_layout() requires a leading instance dimension; "
+                f"got shape {tuple(input_params.shape)}."
+            )
+        input_shape = tuple(int(size) for size in input_params.shape[1:]) or (1,)
+        if any(size < 1 for size in input_shape):
+            raise ValueError(
+                "conditioning_layout() requires non-empty per-instance input dimensions; "
+                f"got shape {tuple(input_params.shape)}."
+            )
+        return {
+            "version": 1,
+            "kind": "generic_tensor",
+            "input_shape": input_shape,
+            "flat_dim": int(prod(input_shape)),
+            "feature_dim": int(input_shape[-1]),
+            "supported_encoders": ("none", "mlp", "pi"),
+        }
+
+    def instance_batch_metadata(self, *, n_instances, seed):
+        """Return family-specific metadata for a sampled instance batch."""
+
+        del n_instances, seed
+        return {}
+
     def sample_instance_batch(self, n_instances=1, seed=2025, **kwargs):
-        sampled = _sample_problem_instances(self, n_instances, seed=seed, **kwargs)
-        return _coerce_problem_instance_batch(self, sampled, n_instances=n_instances, seed=seed)
+        sampled = self.sample_instances(n_instances, seed=seed, **kwargs)
+        metadata = self.instance_batch_metadata(n_instances=n_instances, seed=seed)
+        return _coerce_problem_instance_batch(
+            self,
+            sampled,
+            n_instances=n_instances,
+            seed=seed,
+            metadata=metadata,
+        )
 
     def bind_instance(self, instance):
-        payload = instance.input_data if isinstance(instance, ProblemInstance) else instance
-        objective_payload = instance.objective_data if isinstance(instance, ProblemInstance) else None
-        if hasattr(self, "build_instance"):
-            return self.build_instance(payload, objective_data=objective_payload)
-        raise NotImplementedError(f"{type(self).__name__} does not implement bind_instance().")
+        """Bind one provenance-bearing instance through the family-owned builder."""
 
-    def with_runtime(self, device=None, dtype=None):
-        _set_problem_runtime(self, device=device, dtype=dtype)
-        return self
+        if not isinstance(instance, ProblemInstance):
+            raise TypeError(
+                "instance binding requires ProblemInstance with family provenance; "
+                "use a sampled batch's get_instance() or make_problem_instance()."
+            )
+        expected_identity = self.family_identity
+        if instance.family_identity is None:
+            raise ValueError(
+                "ProblemInstance has no family identity. Sample it from the family before binding."
+            )
+        if instance.family_identity != expected_identity:
+            raise ValueError(
+                "Cannot bind an instance produced by a different family configuration: "
+                f"expected {expected_identity.fingerprint}, "
+                f"got {instance.family_identity.fingerprint}."
+            )
+        build_instance = getattr(self, "_build_bound_instance", None)
+        if not callable(build_instance):
+            raise NotImplementedError(
+                f"{type(self).__name__} has no fixed bound-instance representation. "
+                "It can only be used by a parametric learning route."
+            )
+        return build_instance(
+            instance.input_data,
+            objective_data=instance.objective_data,
+            instance_id=instance.instance_id,
+        )
 
     def is_feasible_xy(self, input_params, y, tol=1e-6):
-        cons = normalize_constraint_violation(self.constraint_residual_xy(input_params, y, clip=False))
-        if not isinstance(cons, torch.Tensor):
-            cons = torch.as_tensor(cons)
-        return cons.max() <= tol
-
-
-class StateBackedParametricProblemBase(ParametricProblemBase):
-    """Parametric-family base for problems whose current instance is stored in object state.
-
-    This is useful for stateful families that already expose a deterministic
-    `objective_x/constraint_x` view over the current internal instance data, but
-    need to participate in the shared `(input_params, y)` learning-route
-    contract without re-implementing the same pass-through methods in each
-    subclass.
-    """
-
-    def objective_xy(self, input_params, y):
-        del input_params
-        return self.objective_x(y)
-
-    def constraint_residual_xy(self, input_params, y, clip=True):
-        del input_params
-        return _call_with_optional_clip(self.constraint_x, y, clip=clip)
-
-    def project_xy(self, input_params, y):
-        del input_params
-        if hasattr(self, "project"):
-            return self.project(y)
-        return y
-
-    def bind_instance(self, instance):
-        if hasattr(self, "build_instance"):
-            return super().bind_instance(instance)
-        return self
+        return is_parametric_problem_feasible(self, input_params, y, tol=tol)
 
 
 def _set_problem_runtime(problem, device=None, dtype=None):
@@ -195,234 +303,25 @@ def _set_problem_runtime(problem, device=None, dtype=None):
             cast_tensors_to_dtype(problem, dtype)
 
 
-def _leading_batch_dim(payload):
-    if payload is None:
-        return None
-    if isinstance(payload, ProblemInstanceBatch):
-        return int(payload.n_instances)
-    if torch.is_tensor(payload):
-        return int(payload.shape[0]) if payload.ndim > 0 else 1
-    if isinstance(payload, (list, tuple)):
-        if not payload:
-            return 0
-        inferred = [_leading_batch_dim(item) for item in payload]
-        inferred = [count for count in inferred if count is not None]
-        return inferred[0] if inferred else len(payload)
-    return None
-
-
-def _infer_instance_count(inputs, objectives=None):
-    for payload in (inputs, objectives):
-        count = _leading_batch_dim(payload)
-        if count is not None:
-            return int(count)
-    return 1
-
-
-def _index_instance_payload(payload, index):
-    if payload is None:
-        return None
-    if torch.is_tensor(payload):
-        return payload[index]
-    if isinstance(payload, (list, tuple)):
-        return type(payload)(_index_instance_payload(item, index) for item in payload)
-    return payload
-
-
-def _make_singleton_instance_batch(family, *, metadata=None):
-    payload = {"deterministic": True}
-    if metadata:
-        payload.update(dict(metadata))
-    return ProblemInstanceBatch(
-        family=str(family),
-        inputs=None,
-        objectives=None,
-        n_instances=1,
-        metadata=payload,
-    )
-
-
-def _coerce_problem_instance_batch(problem, sampled, *, n_instances, seed=2025):
-    if isinstance(sampled, ProblemInstanceBatch):
-        metadata = dict(sampled.metadata)
-        metadata.setdefault("seed", int(seed))
-        metadata.setdefault("requested_n_instances", int(n_instances))
-        return ProblemInstanceBatch(
-            family=sampled.family,
-            inputs=sampled.inputs,
-            objectives=sampled.objectives,
-            n_instances=sampled.n_instances,
-            metadata=metadata,
-        )
-    if isinstance(sampled, tuple) and len(sampled) == 2:
-        inputs, objectives = sampled
-    else:
-        inputs, objectives = sampled, None
-    return ProblemInstanceBatch(
-        family=getattr(problem, "name", type(problem).__name__),
-        inputs=inputs,
-        objectives=objectives,
-        n_instances=_infer_instance_count(inputs, objectives),
-        metadata={
-            "seed": int(seed),
-            "requested_n_instances": int(n_instances),
-        },
-    )
-
-
-def sample_problem_instance_batch(problem, *, n_instances=1, seed=2025, **kwargs):
-    if hasattr(problem, "sample_instance_batch"):
-        return problem.sample_instance_batch(n_instances=n_instances, seed=seed, **kwargs)
-    return _make_singleton_instance_batch(getattr(problem, "name", type(problem).__name__))
-
-
-def bind_problem_instance(problem, instance):
-    if not hasattr(problem, "bind_instance"):
-        return problem
-    return problem.bind_instance(instance)
-
-
-def bind_singleton_problem_instance(problem, *, seed=2025, **kwargs):
-    if not hasattr(problem, "sample_instance_batch") or not hasattr(problem, "bind_instance"):
-        return problem
-    instance_batch = sample_problem_instance_batch(problem, n_instances=1, seed=seed, **kwargs)
-    return bind_problem_instance(problem, instance_batch.get_instance(0))
-
-
-def _sample_problem_instances(problem, n_samples, seed=2025, **kwargs):
-    if hasattr(problem, "sample_instances"):
-        try:
-            return problem.sample_instances(n_samples, seed=seed, **kwargs)
-        except NotImplementedError:
-            pass
-    if hasattr(problem, "generate_problem_samples_torch"):
-        return problem.generate_problem_samples_torch(n_samples=n_samples, seed=seed, **kwargs)
-    raise NotImplementedError(f"{type(problem).__name__} does not implement a sampling routine.")
-
-
-def _signature_or_none(fn):
-    try:
-        return inspect.signature(fn)
-    except (TypeError, ValueError):
-        return None
-
-
-def _accepts_keyword(fn, name):
-    signature = _signature_or_none(fn)
-    if signature is None:
-        return False
-    for param in signature.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-    param = signature.parameters.get(name)
-    return param is not None and param.kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    )
-
-
-def _call_with_optional_clip(fn, *args, clip=True):
-    if _accepts_keyword(fn, "clip"):
-        return fn(*args, clip=clip)
-    return fn(*args)
-
-
 class TensorRuntimeMixin:
     """Shared runtime helper for problem classes that only store tensor attributes."""
 
     def to_device(self, device):
         device = torch.device(device)
-        for attr_name in dir(self):
-            attr = getattr(self, attr_name)
-            if isinstance(attr, torch.Tensor):
-                setattr(self, attr_name, attr.to(device))
-        self.device = device
+        return move_tensors_to_device(self, device)
+
+    def to_dtype(self, dtype):
+        """Cast floating tensor state and persist the effective runtime dtype."""
+
+        dtype = resolve_torch_dtype(dtype)
+        cast_tensors_to_dtype(self, dtype)
+        self.dtype = dtype
         return self
 
 
-class _DelegatingProblemAdapterBase:
-    """Shared metadata/runtime/delegation logic for problem adapters."""
-
-    def __init__(self, problem, name=None, *, default_parametric=False):
-        self.problem = problem
-        self.name = name or type(problem).__name__
-        self.nvar = getattr(problem, "nvar", None)
-        self.n_constraints = getattr(problem, "n_constraints", None)
-        self.has_eq = bool(getattr(problem, "has_eq", False))
-        self.is_parametric = bool(getattr(problem, "is_parametric", default_parametric))
-
-    def sample_instances(self, n_samples, seed=2025, **kwargs):
-        return _sample_problem_instances(self.problem, n_samples, seed=seed, **kwargs)
-
-    def sample_instance_batch(self, n_instances=1, seed=2025, **kwargs):
-        if hasattr(self.problem, "sample_instance_batch"):
-            return self.problem.sample_instance_batch(n_instances=n_instances, seed=seed, **kwargs)
-        try:
-            sampled = _sample_problem_instances(self.problem, n_instances, seed=seed, **kwargs)
-        except NotImplementedError:
-            return _make_singleton_instance_batch(self.name)
-        return _coerce_problem_instance_batch(
-            self.problem,
-            sampled,
-            n_instances=n_instances,
-            seed=seed,
-        )
-
-    def with_runtime(self, device=None, dtype=None):
-        _set_problem_runtime(self.problem, device=device, dtype=dtype)
-        return self
-
-    def bind_instance(self, instance):
-        if hasattr(self.problem, "bind_instance"):
-            return self.problem.bind_instance(instance)
-        return self.problem
-
-    def __getattr__(self, name):
-        return getattr(self.problem, name)
-
-
-class FixedProblemParametricAdapter(_DelegatingProblemAdapterBase, ParametricProblemBase):
-    """Adapt a fixed deterministic problem into a degenerate parametric family."""
-
-    def __init__(self, problem, name=None):
-        super().__init__(problem, name=name, default_parametric=True)
-
-    def objective_xy(self, input_params, y):
-        del input_params
-        if hasattr(self.problem, "objective_x"):
-            return self.problem.objective_x(y)
-        if hasattr(self.problem, "objective"):
-            return self.problem.objective(y)
-        raise AttributeError(f"{type(self.problem).__name__} is missing objective_x/objective.")
-
-    def constraint_residual_xy(self, input_params, y, clip=True):
-        del input_params
-        if hasattr(self.problem, "constraint_x"):
-            return _call_with_optional_clip(self.problem.constraint_x, y, clip=clip)
-        if hasattr(self.problem, "constraint_residual"):
-            return _call_with_optional_clip(self.problem.constraint_residual, y, clip=clip)
-        raise AttributeError(f"{type(self.problem).__name__} is missing a constraint interface.")
-
-    def project_xy(self, input_params, y):
-        del input_params
-        if hasattr(self.problem, "project"):
-            return self.problem.project(y)
-        return y
-
-    def sample_instance_batch(self, n_instances=1, seed=2025, **kwargs):
-        del n_instances, seed, kwargs
-        return _make_singleton_instance_batch(self.name)
-
-    def bind_instance(self, instance):
-        del instance
-        return self.problem
-
-
-def normalize_constraint_violation(cons):
-    """Standardize constraint tensors to `B x m` layout when possible."""
-    if isinstance(cons, torch.Tensor):
-        if cons.ndim == 0:
-            return cons.view(1, 1)
-        if cons.ndim == 1:
-            return cons.view(-1, 1)
-    return cons
+__all__ = [
+    "BaseProblem",
+    "BoundProblemBase",
+    "ParametricProblemBase",
+    "TensorRuntimeMixin",
+]

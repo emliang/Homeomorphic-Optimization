@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from time import perf_counter
-
 import numpy as np
 import torch
 
+from homopt.optim.base import FixedOptimizerBase
 from homopt.optim.core.config import _validate_stepsize_rule
 from homopt.optim.core.constraints import (
     _constraint_residual,
@@ -14,13 +13,15 @@ from homopt.optim.core.constraints import (
     _is_better_candidate,
 )
 from homopt.optim.core.penalty import _update_penalty_coefficient
+from homopt.optim.core.result import OptimizerRunResult
 from homopt.optim.core.tensors import (
     _as_problem_row,
     _problem_tensor_kwargs,
-    _randn_problem_row,
 )
 from homopt.optim.core.verbose import write_iteration_row as _write_verbose_iteration_row
+from homopt.problems.stiefel import make_stiefel_initial_point
 from homopt.solvers.stiefel import _CvxpyConvexSideProjector
+from homopt.utils import synchronized_perf_counter
 
 
 def _project_stiefel_tangent(problem, x, euclidean_grad):
@@ -29,16 +30,6 @@ def _project_stiefel_tangent(problem, x, euclidean_grad):
     xtg = torch.matmul(X.transpose(1, 2), G)
     sym_xtg = 0.5 * (xtg + xtg.transpose(1, 2))
     return (G - torch.matmul(X, sym_xtg)).reshape_as(x)
-
-
-def _stiefel_initial_point(problem, x_init=None, seed=2025, *, retract):
-    if x_init is None:
-        if seed is not None:
-            torch.manual_seed(int(seed))
-        x = _randn_problem_row(problem, problem.nvar)
-    else:
-        x = _as_problem_row(problem, x_init)
-    return problem.retract(x) if retract else x
 
 
 def _new_dual_row(problem, width):
@@ -69,20 +60,110 @@ def _append_stiefel_state(
     return eq_violation, ineq_violation, violation
 
 
-def _update_best_stiefel_state(x, objective, violation, best_x, best_objective, best_violation):
+def _update_best_stiefel_state(
+    x,
+    objective,
+    violation,
+    best_x,
+    best_objective,
+    best_violation,
+    *,
+    iteration,
+    best_iteration,
+):
     if _is_better_candidate(violation, objective, best_violation, best_objective):
-        return x.detach().clone(), objective, violation
-    return best_x, best_objective, best_violation
+        return x.detach().clone(), objective, violation, int(iteration)
+    return best_x, best_objective, best_violation, int(best_iteration)
 
 
-class StiefelALMEQPGDOptimizer:
+def _select_stiefel_return_point(
+    *,
+    final_x,
+    best_x,
+    return_best_violation,
+    final_iteration,
+    best_iteration,
+):
+    """Apply the explicit returned-point policy to a Stiefel trajectory."""
+
+    if return_best_violation:
+        return (
+            best_x,
+            "best_canonical_violation",
+            "canonical_full_violation_then_objective",
+            int(best_iteration),
+        )
+    return final_x, "final", None, int(final_iteration)
+
+
+def _stiefel_optimizer_result(payload):
+    """Convert a Stiefel solver payload into the fixed-optimizer result contract."""
+
+    extras = dict(payload.get("extras") or {})
+    objective_trajectory = np.asarray(extras.get("objective_traj", []), dtype=float).reshape(-1)
+    trajectory_length = int(objective_trajectory.size)
+
+    def _violation_trajectory(name):
+        values = np.asarray(extras.get(name, []), dtype=float).reshape(-1)
+        if values.size == trajectory_length:
+            return values
+        if values.size == 0:
+            return np.zeros(trajectory_length, dtype=float)
+        raise ValueError(
+            f"Stiefel {name} length {values.size} does not match "
+            f"objective trajectory length {trajectory_length}."
+        )
+
+    eq_violation = _violation_trajectory("eq_violation_traj")
+    ineq_violation = _violation_trajectory("ineq_violation_traj")
+    solution = np.asarray(payload["solution"])
+    point_metadata = {
+        key: extras[key]
+        for key in (
+            "returned_point_kind",
+            "returned_point_selection_metric",
+            "returned_point_iteration",
+        )
+        if key in extras
+    }
+    return OptimizerRunResult(
+        final_decision=solution,
+        # These legacy solver loops record scalar diagnostics but not accepted
+        # decision states. Keep the trajectory empty so reporting consumes the
+        # recorded objective/violation histories instead of inventing a path.
+        decision_trajectory=[],
+        objective_trajectory=objective_trajectory,
+        violation_trajectory=np.maximum(eq_violation, ineq_violation),
+        per_iter_time=np.asarray(extras.get("iter_time", []), dtype=float),
+        extra_metrics={**dict(payload), **point_metadata},
+    )
+
+
+class _StiefelIterativeOptimizerBase(FixedOptimizerBase):
+    """Shared fixed-optimizer adapter for Stiefel ``solve_result`` methods."""
+
+    def optimize(self, initial_point=None, verbose=False, seed=2025):
+        solve_params = dict(self.params)
+        solve_params.setdefault("seed", seed)
+        solve_params.setdefault("verbose", verbose)
+        return _stiefel_optimizer_result(
+            self.solve_result(x_init=initial_point, **solve_params)
+        )
+
+    def solve(self, x_init=None, **kwargs):
+        return self.solve_result(x_init=x_init, **kwargs)["solution"]
+
+
+class StiefelALMEQPGDOptimizer(_StiefelIterativeOptimizerBase):
     """Equality-ALM baseline with CVXPY projection onto convex side constraints."""
 
-    def __init__(self, problem):
-        self.problem = problem
-
     def _initial_point(self, x_init=None, seed=2025):
-        return _stiefel_initial_point(self.problem, x_init=x_init, seed=seed, retract=False)
+        return make_stiefel_initial_point(
+            self.problem,
+            x_init=x_init,
+            seed=seed,
+            retract=False,
+        )
 
     def _as_problem_row(self, x):
         return _as_problem_row(self.problem, x)
@@ -108,9 +189,6 @@ class StiefelALMEQPGDOptimizer:
         projected, projection_time = projector.project(x.detach().cpu().numpy())
         return self._as_problem_row(projected), projection_time
 
-    def solve(self, x_init=None, **kwargs):
-        return self.solve_result(x_init=x_init, **kwargs)["solution"]
-
     def solve_result(
         self,
         x_init=None,
@@ -133,12 +211,13 @@ class StiefelALMEQPGDOptimizer:
         projection_time_limit_sec=None,
         projection_verbose=False,
         projection_solver_priority=None,
+        return_best_violation=False,
         seed=2025,
         verbose=False,
         verbose_interval=50,
     ):
         stepsize_rule = _validate_stepsize_rule(stepsize_rule)
-        start = perf_counter()
+        start = synchronized_perf_counter(self.problem.device)
         projector = _CvxpyConvexSideProjector(
             self.problem,
             solver_options=projection_solver_options,
@@ -159,27 +238,29 @@ class StiefelALMEQPGDOptimizer:
         eq_violation_traj = [eq_violation]
         ineq_violation_traj = [ineq_violation]
         iter_time = []
+        outer_iter_time = []
         inner_iter_time = []
         projection_time_traj = []
         inner_projection_time_traj = []
         best_x = x.detach().clone()
         best_violation = violation
         best_objective = objective_traj[-1]
+        best_iteration = 0
         lr = float(learning_rate)
         status = "max_iterations"
         printed_verbose_header = False
 
         for outer_iter in range(int(outer_iterations)):
-            outer_start = perf_counter()
-            if perf_counter() - start >= float(max_running_time):
+            outer_start = synchronized_perf_counter(self.problem.device)
+            if synchronized_perf_counter(self.problem.device) - start >= float(max_running_time):
                 status = "time_limit"
                 break
             x_outer = x.detach().clone()
             for inner_iter in range(int(inner_iterations)):
-                if perf_counter() - start >= float(max_running_time):
+                if synchronized_perf_counter(self.problem.device) - start >= float(max_running_time):
                     status = "time_limit"
                     break
-                iter_start = perf_counter()
+                iter_start = synchronized_perf_counter(self.problem.device)
                 grad = self._augmented_lagrangian_gradient(
                     x,
                     dual_var,
@@ -205,12 +286,12 @@ class StiefelALMEQPGDOptimizer:
                 )
                 if stepsize_rule == "adaptive" and candidate_merit > merit_traj[-1]:
                     lr = max(lr * float(lr_decay), float(min_lr))
-                    inner_iter_time.append(float(perf_counter() - iter_start))
+                    inner_iter_time.append(float(synchronized_perf_counter(self.problem.device) - iter_start))
                     inner_projection_time_traj.append(float(projection_time))
                     continue
 
                 x = candidate.detach()
-                step_time = float(perf_counter() - iter_start)
+                step_time = float(synchronized_perf_counter(self.problem.device) - iter_start)
                 objective = float(self.problem.objective_x(x).item())
                 eq_violation, ineq_violation, violation = _append_stiefel_state(
                     problem=self.problem,
@@ -226,13 +307,15 @@ class StiefelALMEQPGDOptimizer:
                 inner_iter_time.append(step_time)
                 projection_time_traj.append(float(projection_time))
                 inner_projection_time_traj.append(float(projection_time))
-                best_x, best_objective, best_violation = _update_best_stiefel_state(
+                best_x, best_objective, best_violation, best_iteration = _update_best_stiefel_state(
                     x,
                     objective,
                     violation,
                     best_x,
                     best_objective,
                     best_violation,
+                    iteration=len(objective_traj) - 1,
+                    best_iteration=best_iteration,
                 )
             if status == "time_limit":
                 break
@@ -243,6 +326,8 @@ class StiefelALMEQPGDOptimizer:
                 dual_var = torch.clamp(dual_var, min=-float(max_dual), max=float(max_dual))
             penalty_coef = _update_penalty_coefficient(float(penalty_coef), float(penalty_growth), float(max_penalty))
             eq_violation, ineq_violation, violation = _constraint_violation_summary(self.problem, x)
+            outer_time = synchronized_perf_counter(self.problem.device) - outer_start
+            outer_iter_time.append(float(outer_time))
             printed_verbose_header = _write_verbose_iteration_row(
                 print,
                 enabled=verbose,
@@ -256,7 +341,7 @@ class StiefelALMEQPGDOptimizer:
                 dual_norm=float(torch.norm(dual_var).item()),
                 penalty=penalty_coef,
                 lag_gap=None,
-                iter_time=perf_counter() - outer_start,
+                iter_time=outer_time,
             )
             if violation <= float(convergence_threshold):
                 status = "converged"
@@ -264,13 +349,22 @@ class StiefelALMEQPGDOptimizer:
         else:
             status = "max_iterations"
 
-        objective = float(self.problem.objective_x(best_x).item())
-        eq_violation, ineq_violation, violation = _constraint_violation_summary(self.problem, best_x)
+        solution, returned_point_kind, returned_point_selection_metric, returned_point_iteration = (
+            _select_stiefel_return_point(
+                final_x=x,
+                best_x=best_x,
+                return_best_violation=bool(return_best_violation),
+                final_iteration=len(objective_traj) - 1,
+                best_iteration=best_iteration,
+            )
+        )
+        objective = float(self.problem.objective_x(solution).item())
+        eq_violation, ineq_violation, violation = _constraint_violation_summary(self.problem, solution)
         return {
-            "solution": best_x.detach().cpu().numpy(),
+            "solution": solution.detach().cpu().numpy(),
             "status": status,
             "objective": objective,
-            "runtime_total": float(perf_counter() - start),
+            "runtime_total": float(synchronized_perf_counter(self.problem.device) - start),
             "violation": violation,
             "feasible": bool(violation <= 1e-6),
             "extras": {
@@ -281,6 +375,7 @@ class StiefelALMEQPGDOptimizer:
                 "eq_violation_traj": np.asarray(eq_violation_traj, dtype=float),
                 "ineq_violation_traj": np.asarray(ineq_violation_traj, dtype=float),
                 "iter_time": np.asarray(iter_time, dtype=float),
+                "outer_iter_time": np.asarray(outer_iter_time, dtype=float),
                 "inner_iter_time": np.asarray(inner_iter_time, dtype=float),
                 "projection_time_traj": np.asarray(projection_time_traj, dtype=float),
                 "inner_projection_time_traj": np.asarray(inner_projection_time_traj, dtype=float),
@@ -288,23 +383,23 @@ class StiefelALMEQPGDOptimizer:
                 "outer_iterations": int(outer_iterations),
                 "inner_iterations": int(inner_iterations),
                 "penalty_coef": float(penalty_coef),
+                "returned_point_kind": returned_point_kind,
+                "returned_point_selection_metric": returned_point_selection_metric,
+                "returned_point_iteration": returned_point_iteration,
             },
         }
 
 
-class StiefelRetractionOptimizer:
+class StiefelRetractionOptimizer(_StiefelIterativeOptimizerBase):
     """Riemannian quadratic-penalty baseline using tangent projection and QR retraction."""
 
-    def __init__(self, problem):
-        self.problem = problem
+    def __init__(self, problem, params=None):
+        super().__init__(problem=problem, params=params)
         if getattr(problem, "B_eq", None) is not None:
             raise NotImplementedError("StiefelRetractionOptimizer currently supports only B_eq=None.")
 
     def _initial_point(self, x_init=None, seed=2025):
-        return _stiefel_initial_point(self.problem, x_init=x_init, seed=seed, retract=True)
-
-    def solve(self, x_init=None, **kwargs):
-        return self.solve_result(x_init=x_init, **kwargs)["solution"]
+        return make_stiefel_initial_point(self.problem, x_init=x_init, seed=seed)
 
     def _penalized_objective_x(self, x, inequality_penalty_coef):
         objective = self.problem.objective_x(x).view(-1)
@@ -342,6 +437,7 @@ class StiefelRetractionOptimizer:
         penalty_growth=1.0,
         max_penalty=1e4,
         inequality_penalty_coef=None,
+        return_best_violation=False,
         seed=2025,
         verbose=False,
         verbose_interval=50,
@@ -353,7 +449,7 @@ class StiefelRetractionOptimizer:
         if inequality_penalty_coef is not None:
             penalty_coef = float(inequality_penalty_coef)
 
-        start = perf_counter()
+        start = synchronized_perf_counter(self.problem.device)
         x = self._initial_point(x_init=x_init, seed=seed)
         best_x = x.detach().clone()
         objective_traj = [float(self.problem.objective_x(x).item())]
@@ -367,6 +463,7 @@ class StiefelRetractionOptimizer:
         inner_iter_time = []
         best_violation = violation
         best_objective = objective_traj[-1]
+        best_iteration = 0
 
         lr = float(learning_rate)
         status = "max_iterations"
@@ -374,14 +471,20 @@ class StiefelRetractionOptimizer:
         total_inner_steps = 0
         last_grad_norm = None
         for outer_iter in range(int(outer_iterations)):
-            outer_start = perf_counter()
-            if max_running_time is not None and perf_counter() - start >= float(max_running_time):
+            outer_start = synchronized_perf_counter(self.problem.device)
+            if (
+                max_running_time is not None
+                and synchronized_perf_counter(self.problem.device) - start >= float(max_running_time)
+            ):
                 status = "time_limit"
                 break
             current_merit = float(self._penalized_objective_x(x, penalty_coef).item())
             for inner_iter in range(int(inner_iterations)):
-                iter_start = perf_counter()
-                if max_running_time is not None and perf_counter() - start >= float(max_running_time):
+                iter_start = synchronized_perf_counter(self.problem.device)
+                if (
+                    max_running_time is not None
+                    and synchronized_perf_counter(self.problem.device) - start >= float(max_running_time)
+                ):
                     status = "time_limit"
                     break
                 grad = self._riemannian_penalized_gradient_x(x, penalty_coef)
@@ -397,11 +500,11 @@ class StiefelRetractionOptimizer:
                 candidate_merit = float(self._penalized_objective_x(candidate, penalty_coef).item())
                 if stepsize_rule == "adaptive" and candidate_merit > current_merit:
                     lr = max(lr * float(lr_decay), float(min_lr))
-                    inner_iter_time.append(float(perf_counter() - iter_start))
+                    inner_iter_time.append(float(synchronized_perf_counter(self.problem.device) - iter_start))
                     continue
 
                 x = candidate.detach()
-                step_time = float(perf_counter() - iter_start)
+                step_time = float(synchronized_perf_counter(self.problem.device) - iter_start)
                 current_merit = candidate_merit
                 eq_violation, ineq_violation, violation = _append_stiefel_state(
                     problem=self.problem,
@@ -415,15 +518,17 @@ class StiefelRetractionOptimizer:
                 )
                 accepted_iter_time.append(step_time)
                 inner_iter_time.append(step_time)
-                best_x, best_objective, best_violation = _update_best_stiefel_state(
+                best_x, best_objective, best_violation, best_iteration = _update_best_stiefel_state(
                     x,
                     candidate_objective,
                     violation,
                     best_x,
                     best_objective,
                     best_violation,
+                    iteration=len(objective_traj) - 1,
+                    best_iteration=best_iteration,
                 )
-            outer_time = perf_counter() - outer_start
+            outer_time = synchronized_perf_counter(self.problem.device) - outer_start
             outer_iter_time.append(float(outer_time))
             if status in {"time_limit", "converged"}:
                 break
@@ -455,13 +560,22 @@ class StiefelRetractionOptimizer:
                 )
                 penalty_traj.append(float(penalty_coef))
 
-        objective = float(self.problem.objective_x(best_x).item())
-        eq_violation, ineq_violation, violation = _constraint_violation_summary(self.problem, best_x)
+        solution, returned_point_kind, returned_point_selection_metric, returned_point_iteration = (
+            _select_stiefel_return_point(
+                final_x=x,
+                best_x=best_x,
+                return_best_violation=bool(return_best_violation),
+                final_iteration=len(objective_traj) - 1,
+                best_iteration=best_iteration,
+            )
+        )
+        objective = float(self.problem.objective_x(solution).item())
+        eq_violation, ineq_violation, violation = _constraint_violation_summary(self.problem, solution)
         return {
-            "solution": best_x.detach().cpu().numpy(),
+            "solution": solution.detach().cpu().numpy(),
             "status": status,
             "objective": objective,
-            "runtime_total": float(perf_counter() - start),
+            "runtime_total": float(synchronized_perf_counter(self.problem.device) - start),
             "violation": violation,
             "feasible": bool(violation <= 1e-6),
             "extras": {
@@ -479,23 +593,23 @@ class StiefelRetractionOptimizer:
                 "inner_iterations": int(inner_iterations),
                 "penalty_coef": float(penalty_coef),
                 "inequality_penalty_coef": float(penalty_coef),
+                "returned_point_kind": returned_point_kind,
+                "returned_point_selection_metric": returned_point_selection_metric,
+                "returned_point_iteration": returned_point_iteration,
             },
         }
 
 
-class StiefelRetractionALMOptimizer:
+class StiefelRetractionALMOptimizer(_StiefelIterativeOptimizerBase):
     """Riemannian ALM baseline for convex side inequalities on the Stiefel manifold."""
 
-    def __init__(self, problem):
-        self.problem = problem
+    def __init__(self, problem, params=None):
+        super().__init__(problem=problem, params=params)
         if getattr(problem, "B_eq", None) is not None:
             raise NotImplementedError("StiefelRetractionALMOptimizer currently supports only B_eq=None.")
 
     def _initial_point(self, x_init=None, seed=2025):
-        return _stiefel_initial_point(self.problem, x_init=x_init, seed=seed, retract=True)
-
-    def solve(self, x_init=None, **kwargs):
-        return self.solve_result(x_init=x_init, **kwargs)["solution"]
+        return make_stiefel_initial_point(self.problem, x_init=x_init, seed=seed)
 
     def _inequality_augmented_lagrangian_value(self, x, dual_var, penalty_coef):
         objective = self.problem.objective_x(x).view(-1)
@@ -530,13 +644,14 @@ class StiefelRetractionALMOptimizer:
         penalty_growth=1.2,
         max_penalty=1e4,
         max_dual=1e4,
+        return_best_violation=False,
         seed=2025,
         verbose=False,
         verbose_interval=50,
     ):
         stepsize_rule = _validate_stepsize_rule(stepsize_rule)
 
-        start = perf_counter()
+        start = synchronized_perf_counter(self.problem.device)
         x = self._initial_point(x_init=x_init, seed=seed)
         dual_var = _new_dual_row(self.problem, getattr(self.problem, "ncon", 0))
         objective_traj = [float(self.problem.objective_x(x).item())]
@@ -552,6 +667,7 @@ class StiefelRetractionALMOptimizer:
         best_x = x.detach().clone()
         best_violation = violation
         best_objective = objective_traj[-1]
+        best_iteration = 0
         lr = float(learning_rate)
         status = "max_iterations"
         printed_verbose_header = False
@@ -559,16 +675,16 @@ class StiefelRetractionALMOptimizer:
         lag_gap_traj = []
 
         for outer_iter in range(int(outer_iterations)):
-            outer_start = perf_counter()
-            if perf_counter() - start >= float(max_running_time):
+            outer_start = synchronized_perf_counter(self.problem.device)
+            if synchronized_perf_counter(self.problem.device) - start >= float(max_running_time):
                 status = "time_limit"
                 break
             current_merit = float(self._inequality_augmented_lagrangian_value(x, dual_var, penalty_coef).item())
             for inner_iter in range(int(inner_iterations)):
-                if perf_counter() - start >= float(max_running_time):
+                if synchronized_perf_counter(self.problem.device) - start >= float(max_running_time):
                     status = "time_limit"
                     break
-                iter_start = perf_counter()
+                iter_start = synchronized_perf_counter(self.problem.device)
                 grad = self._riemannian_augmented_lagrangian_gradient_x(x, dual_var, penalty_coef)
                 last_grad_norm = float(torch.norm(grad).item())
                 if last_grad_norm <= float(convergence_threshold) and violation <= float(convergence_threshold):
@@ -581,11 +697,11 @@ class StiefelRetractionALMOptimizer:
                 )
                 if stepsize_rule == "adaptive" and candidate_merit > current_merit:
                     lr = max(lr * float(lr_decay), float(min_lr))
-                    inner_iter_time.append(float(perf_counter() - iter_start))
+                    inner_iter_time.append(float(synchronized_perf_counter(self.problem.device) - iter_start))
                     continue
 
                 x = candidate.detach()
-                step_time = float(perf_counter() - iter_start)
+                step_time = float(synchronized_perf_counter(self.problem.device) - iter_start)
                 current_merit = candidate_merit
                 objective = float(self.problem.objective_x(x).item())
                 eq_violation, ineq_violation, violation = _append_stiefel_state(
@@ -600,15 +716,17 @@ class StiefelRetractionALMOptimizer:
                 )
                 iter_time.append(step_time)
                 inner_iter_time.append(step_time)
-                best_x, best_objective, best_violation = _update_best_stiefel_state(
+                best_x, best_objective, best_violation, best_iteration = _update_best_stiefel_state(
                     x,
                     objective,
                     violation,
                     best_x,
                     best_objective,
                     best_violation,
+                    iteration=len(objective_traj) - 1,
+                    best_iteration=best_iteration,
                 )
-            outer_time = perf_counter() - outer_start
+            outer_time = synchronized_perf_counter(self.problem.device) - outer_start
             outer_iter_time.append(float(outer_time))
             lag_gap_traj.append(float(last_grad_norm))
             if status in {"time_limit", "converged"}:
@@ -646,13 +764,22 @@ class StiefelRetractionALMOptimizer:
         else:
             status = "max_iterations"
 
-        objective = float(self.problem.objective_x(best_x).item())
-        eq_violation, ineq_violation, violation = _constraint_violation_summary(self.problem, best_x)
+        solution, returned_point_kind, returned_point_selection_metric, returned_point_iteration = (
+            _select_stiefel_return_point(
+                final_x=x,
+                best_x=best_x,
+                return_best_violation=bool(return_best_violation),
+                final_iteration=len(objective_traj) - 1,
+                best_iteration=best_iteration,
+            )
+        )
+        objective = float(self.problem.objective_x(solution).item())
+        eq_violation, ineq_violation, violation = _constraint_violation_summary(self.problem, solution)
         return {
-            "solution": best_x.detach().cpu().numpy(),
+            "solution": solution.detach().cpu().numpy(),
             "status": status,
             "objective": objective,
-            "runtime_total": float(perf_counter() - start),
+            "runtime_total": float(synchronized_perf_counter(self.problem.device) - start),
             "violation": violation,
             "feasible": bool(violation <= 1e-6),
             "extras": {
@@ -673,5 +800,8 @@ class StiefelRetractionALMOptimizer:
                 "inner_iterations": int(inner_iterations),
                 "penalty_coef": float(penalty_coef),
                 "dual_norm": float(torch.norm(dual_var).item()),
+                "returned_point_kind": returned_point_kind,
+                "returned_point_selection_metric": returned_point_selection_metric,
+                "returned_point_iteration": returned_point_iteration,
             },
         }

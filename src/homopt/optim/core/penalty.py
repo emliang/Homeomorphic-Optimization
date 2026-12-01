@@ -136,4 +136,20 @@ def _update_penalty_outer_learning_rate(
     return current_lr
 
 
+def _build_penalty_outer_learning_rate_callback(owner):
+    """Bind shared outer learning-rate controls to one penalty optimizer."""
+
+    def _update(current_lr, recorder, outer_iter):
+        del outer_iter
+        return _update_penalty_outer_learning_rate(
+            current_lr,
+            recorder,
+            stepsize_rule=owner.outer_stepsize_rule,
+            lr_decay=owner.outer_lr_decay,
+            min_lr=owner.min_lr,
+        )
+
+    return _update
+
+
 __all__ = [name for name in globals() if name.startswith("_") and not name.startswith("__")]

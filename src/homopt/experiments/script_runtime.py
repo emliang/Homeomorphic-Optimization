@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+from argparse import ArgumentParser
 import copy
 from pathlib import Path
 
 import torch
 
 from homopt.experiments import default_script_output_dir, record_script_run
+from homopt.experiments.common.config import deep_merged
 from homopt.experiments.common.naming import labeled_run_name, sanitize_label, scale_label
 
 
 _CUDA_FALLBACK_WARNED = set()
-SCRIPT_ONLY_PARAM_KEYS = {"result_label", "scale_label"}
+_DEVICE_PROVENANCE_KEYS = {
+    "requested_device",
+    "effective_device",
+    "device_resolution_reason",
+}
+SCRIPT_ONLY_PARAM_KEYS = {"result_label", "scale_label", *_DEVICE_PROVENANCE_KEYS}
 
 
 def _warn_cuda_fallback(original, replacement, reason):
@@ -21,8 +28,8 @@ def _warn_cuda_fallback(original, replacement, reason):
         return
     _CUDA_FALLBACK_WARNED.add(key)
     print(
-        f"[HomOPT scripts] Requested device={original!r} but {reason}; "
-        f"using device={replacement!r}."
+        f"[HomOPT scripts] Resolved device={original!r} to device={replacement!r} "
+        f"because {reason}."
     )
 
 
@@ -35,67 +42,71 @@ def _device_with_cuda_fallback(value):
         return value
     if device_text == "auto":
         if torch.cuda.is_available():
-            return value
+            return "cuda:0"
         _warn_cuda_fallback(value, "cpu", "CUDA is unavailable")
         return "cpu"
-    if not device_text.startswith("cuda"):
-        return value
-    if not torch.cuda.is_available():
-        _warn_cuda_fallback(value, "cpu", "CUDA is unavailable")
-        return "cpu"
-    if ":" in device_text:
-        try:
-            index = int(device_text.split(":", 1)[1])
-        except ValueError:
-            return value
-        if index >= torch.cuda.device_count():
-            _warn_cuda_fallback(value, "cpu", f"CUDA device index {index} is unavailable")
-            return "cpu"
+    # Explicit requests are never downgraded.  Device construction/allocation
+    # will fail loudly if the requested backend or index is unavailable.
     return value
 
 
-def _apply_runtime_device_fallback(value):
-    if isinstance(value, dict):
-        return {
-            key: _device_with_cuda_fallback(val) if key == "device" else _apply_runtime_device_fallback(val)
-            for key, val in value.items()
-        }
-    if isinstance(value, list):
-        return [_apply_runtime_device_fallback(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_apply_runtime_device_fallback(item) for item in value)
-    return value
-
-
-def _merge_params_raw(base, overrides=None):
-    result = copy.deepcopy(base or {})
-    for key, value in (overrides or {}).items():
-        if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = _merge_params_raw(result[key], value)
-        else:
-            result[key] = copy.deepcopy(value)
-    return result
+def _device_resolution(value, replacement):
+    requested = str(value)
+    effective = str(replacement)
+    payload = {
+        "requested": requested,
+        "effective": effective,
+        "mode": "auto" if requested.strip().lower() == "auto" else "explicit",
+    }
+    if requested.strip().lower() == "auto":
+        payload["reason"] = (
+            "CUDA is available; selected cuda:0."
+            if effective.startswith("cuda")
+            else "CUDA is unavailable; selected cpu."
+        )
+    return payload
 
 
 def merge_params(base, overrides=None):
-    """Deep-merge overrides into a copy of base params."""
+    """Deep-merge overrides without resolving runtime policy."""
 
-    return _apply_runtime_device_fallback(_merge_params_raw(base, overrides or {}))
+    return deep_merged(base, overrides)
 
 
 def merge_param_layers(*layers):
-    """Deep-merge multiple config layers, then normalize runtime fields once."""
+    """Deep-merge multiple config layers without resolving runtime policy."""
 
     result = {}
     for layer in layers:
-        result = _merge_params_raw(result, layer or {})
-    return _apply_runtime_device_fallback(result)
+        result = deep_merged(result, layer)
+    return result
 
 
 def apply_runtime_device_fallback(params):
-    """Normalize script runtime devices after ad hoc param edits."""
+    """Resolve the script's top-level ``device='auto'`` and record its provenance.
 
-    return _apply_runtime_device_fallback(copy.deepcopy(params or {}))
+    Nested dictionaries are benchmark-owned configuration, not a second device
+    policy surface.  Rewriting them recursively made otherwise inert metadata
+    alter the active configuration and obscured which device the benchmark
+    itself consumes.
+    """
+
+    normalized = copy.deepcopy(params or {})
+    if not isinstance(normalized, dict):
+        return normalized
+    for key in _DEVICE_PROVENANCE_KEYS:
+        normalized.pop(key, None)
+    if "device" not in normalized:
+        return normalized
+    requested = normalized["device"]
+    effective = _device_with_cuda_fallback(requested)
+    normalized["device"] = effective
+    provenance = _device_resolution(requested, effective)
+    normalized["requested_device"] = provenance["requested"]
+    normalized["effective_device"] = provenance["effective"]
+    if provenance.get("reason"):
+        normalized["device_resolution_reason"] = provenance["reason"]
+    return normalized
 
 
 def convex_problem_scale_label(params):
@@ -131,7 +142,7 @@ def script_family(script_file, *, scripts_root):
     return relative.parts[0]
 
 
-def script_output_dir(name, *, repo_root, output_root=None, family=None):
+def _script_output_dir(name, *, repo_root, output_root=None, family=None):
     root = Path(repo_root) / output_root if output_root is not None else Path(repo_root) / "results"
     if family is not None:
         root = root / str(family)
@@ -163,29 +174,20 @@ def benchmark_params(params):
     }
 
 
-def script_run_output_dir(name, *, repo_root, params=None, output_root=None, family=None):
-    output_dir = script_output_dir(name, repo_root=repo_root, output_root=output_root, family=family)
+def _script_run_output_dir(name, *, repo_root, params=None, output_root=None, family=None):
+    output_dir = _script_output_dir(name, repo_root=repo_root, output_root=output_root, family=family)
     label = result_subfolder_label(params)
     return output_dir / label if label else output_dir
 
 
-def labeled_child_output_dir(parent_output_dir, params=None):
+def _labeled_child_output_dir(parent_output_dir, params=None):
     label = result_subfolder_label(params)
     parent = Path(parent_output_dir)
     return parent / label if label else parent
 
 
-def run_script_experiment(name, params, run_fn, *, repo_root, output_dir=None, family=None):
-    return record_script_run(
-        name=name,
-        params=params,
-        run_fn=run_fn,
-        output_dir=output_dir or script_run_output_dir(name, repo_root=repo_root, params=params, family=family),
-    )
-
-
 def _labeled_params(base_params, label, overrides=None, *, label_builder=None):
-    params = merge_params(base_params, overrides or {})
+    params = apply_runtime_device_fallback(merge_params(base_params, overrides or {}))
     if label:
         params["scale_label"] = str(label)
     elif label_builder is not None:
@@ -204,115 +206,117 @@ def make_benchmark_entrypoint(
     instances=None,
     label_builder=None,
 ):
+    """Build a benchmark runner with optional output redirection on `main`."""
+
     if instances is None:
-        target_output_dir = output_dir or script_run_output_dir(
+        runtime_params = apply_runtime_device_fallback(params)
+        target_output_dir = output_dir or _script_run_output_dir(
             name,
             repo_root=repo_root,
-            params=params,
+            params=runtime_params,
             family=family,
         )
 
-        def run():
-            return benchmark(output_dir=target_output_dir, **benchmark_params(params))
+        def _run(run_dir):
+            return benchmark(output_dir=run_dir, **benchmark_params(runtime_params))
 
-        def main():
-            return run_script_experiment(
+        def run():
+            return _run(target_output_dir)
+
+        def main(*, output_dir=None):
+            run_dir = target_output_dir if output_dir is None else Path(output_dir)
+            return record_script_run(
                 name=name,
-                params=params,
-                run_fn=run,
-                repo_root=repo_root,
-                output_dir=target_output_dir,
-                family=family,
+                params=runtime_params,
+                run_fn=lambda: _run(run_dir),
+                output_dir=run_dir,
             )
 
         return run, main, target_output_dir
 
     base_params = params
-    target_output_dir = output_dir or script_output_dir(name, repo_root=repo_root, family=family)
+    target_output_dir = output_dir or _script_output_dir(name, repo_root=repo_root, family=family)
 
     def run(label=None, overrides=None):
-        return run_labeled_benchmark_instance(
+        return _record_labeled_benchmark_instance(
             name,
             benchmark,
             base_params,
             label,
             overrides,
-            repo_root=repo_root,
             label_builder=label_builder,
-            family=family,
             parent_output_dir=target_output_dir,
         )
 
-    def main(selected_instances=None):
-        return run_labeled_benchmark_instances(
+    def main(selected_instances=None, *, output_dir=None):
+        return _record_labeled_benchmark_instances(
             name,
             benchmark,
             base_params,
             instances if selected_instances is None else selected_instances,
-            repo_root=repo_root,
             label_builder=label_builder,
-            family=family,
-            parent_output_dir=target_output_dir,
+            parent_output_dir=target_output_dir if output_dir is None else Path(output_dir),
         )
 
     return run, main, target_output_dir
 
 
-def run_labeled_benchmark_instance(
+def run_script_cli(main, argv=None):
+    """Run an experiment from the command line with an optional result directory."""
+
+    parser = ArgumentParser()
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="Write results here. Multi-instance scripts create a subdirectory for each instance.",
+    )
+    args = parser.parse_args(argv)
+    return main(output_dir=args.output_dir)
+
+
+def _record_labeled_benchmark_instance(
     name,
     benchmark,
     base_params,
     label,
     overrides=None,
     *,
-    repo_root,
     label_builder=None,
-    family=None,
-    parent_output_dir=None,
+    parent_output_dir,
 ):
     params = _labeled_params(base_params, label, overrides, label_builder=label_builder)
     run_name = labeled_run_name(name, params)
-    output_dir = (
-        labeled_child_output_dir(parent_output_dir, params=params)
-        if parent_output_dir is not None
-        else script_run_output_dir(name, repo_root=repo_root, params=params, family=family)
-    )
+    output_dir = _labeled_child_output_dir(parent_output_dir, params=params)
 
     def _run():
         return benchmark(output_dir=output_dir, **benchmark_params(params))
 
-    return run_script_experiment(
+    return record_script_run(
         name=run_name,
         params=params,
         run_fn=_run,
-        repo_root=repo_root,
         output_dir=output_dir,
-        family=family,
     )
 
 
-def run_labeled_benchmark_instances(
+def _record_labeled_benchmark_instances(
     name,
     benchmark,
     base_params,
     instances,
     *,
-    repo_root,
     label_builder=None,
-    family=None,
-    parent_output_dir=None,
+    parent_output_dir,
 ):
     if not instances:
         return [
-            run_labeled_benchmark_instance(
+            _record_labeled_benchmark_instance(
                 name,
                 benchmark,
                 base_params,
                 None,
                 None,
-                repo_root=repo_root,
                 label_builder=label_builder,
-                family=family,
                 parent_output_dir=parent_output_dir,
             )
         ]
@@ -328,15 +332,13 @@ def run_labeled_benchmark_instances(
         display_label = label or (label_builder(display_params) if label_builder is not None else "unlabeled")
         print(f"\n=== Running {display_label} ===")
         results.append(
-            run_labeled_benchmark_instance(
+            _record_labeled_benchmark_instance(
                 name,
                 benchmark,
                 base_params,
                 label,
                 overrides,
-                repo_root=repo_root,
                 label_builder=label_builder,
-                family=family,
                 parent_output_dir=parent_output_dir,
             )
         )
@@ -348,15 +350,10 @@ __all__ = [
     "apply_runtime_device_fallback",
     "benchmark_params",
     "convex_problem_scale_label",
-    "labeled_child_output_dir",
     "make_benchmark_entrypoint",
     "merge_param_layers",
     "merge_params",
     "result_subfolder_label",
-    "run_labeled_benchmark_instance",
-    "run_labeled_benchmark_instances",
-    "run_script_experiment",
+    "run_script_cli",
     "script_family",
-    "script_output_dir",
-    "script_run_output_dir",
 ]

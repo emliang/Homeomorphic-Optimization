@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import torch
-import time
 from tqdm import tqdm
 
-from homopt.optim.base import BaseOptimizer
+from homopt.optim.base import FixedOptimizerBase
 from homopt.optim.core.config import _nag_lookahead, _resolve_acceleration_config, _validate_stepsize_rule
 from homopt.optim.core.constraints import _constraint_violation_split
 from homopt.optim.core.recording import IterationRecorder
-from homopt.optim.core.result import OptimizerRunResult
+from homopt.optim.core.result import OptimizerRunResult, payload_trajectory_metrics
 from homopt.optim.core.tensors import _as_problem_row
 from homopt.optim.core.verbose import write_iteration_row as _write_verbose_iteration_row
+from homopt.utils import synchronized_perf_counter
 
-class RadialDualOptimizer(BaseOptimizer):
+class RadialDualOptimizer(FixedOptimizerBase):
     def __init__(self, problem, params, hom_map=None):
         """
         Radial-dual descent on the generalized gauge radial objective.
@@ -28,8 +28,6 @@ class RadialDualOptimizer(BaseOptimizer):
         if hom_map is None:
             raise ValueError("RadialDualOptimizer requires hom_map.")
         self._init_optimization_params(params)
-        self.problem = problem
-        self.hom_map = hom_map
         self.x_origin = hom_map.center
 
     def _init_optimization_params(self, params):
@@ -44,7 +42,9 @@ class RadialDualOptimizer(BaseOptimizer):
         self.lr_decay = params['lr_decay']
         self.min_lr = params['min_lr']
         self.verbose_interval = int(params.get("verbose_interval", 50))
-        self.smooth = params['smooth']
+        # Smoothing is owned solely by the GaugeMap shared by this run.  Some
+        # valid map families have no smoothing mode, so they report ``False``.
+        self.smooth = bool(getattr(self.hom_map, "smooth", False))
         self.convergence_metric = params.get('convergence_metric', 'objective_change')
         self.objective_change_threshold = params.get('objective_change_threshold', self.convergence_threshold)
         self.min_iterations = int(params.get('min_iterations', 1))
@@ -64,11 +64,16 @@ class RadialDualOptimizer(BaseOptimizer):
         else:
             x = _as_problem_row(self.problem, initial_point)
 
-        recorder = IterationRecorder(track_decisions=self.problem.nvar == 2)
+        recorder = IterationRecorder(
+            track_decisions=self.problem.nvar == 2,
+            extra_track_names=("eq_violation", "ineq_violation", "full_violation"),
+        )
+        initial_split = _constraint_violation_split(self.problem, x)
         recorder.record_state(
             self.problem.objective_x(x),
-            self.problem.constraint_x(x).max().view(1, -1),
+            initial_split["full_violation"],
             decision=x,
+            **initial_split,
         )
 
         initial_radial_value = self.problem.radial_primal_obj(x, self.hom_map)
@@ -78,8 +83,9 @@ class RadialDualOptimizer(BaseOptimizer):
         y_velocity = torch.zeros_like(y)
         elapsed_time = 0.0
         printed_verbose_header = False
+        runtime_device = getattr(x, "device", None)
         for iter in tqdm(range(self.max_iterations), disable=not verbose):
-            st = time.time()
+            st = synchronized_perf_counter(runtime_device)
             if self.acceleration_method == "nag":
                 y_mid = _nag_lookahead(y, y_velocity, self.acceleration_beta)
             else:
@@ -93,18 +99,18 @@ class RadialDualOptimizer(BaseOptimizer):
             if self.acceleration_method == "nag":
                 y_velocity = (y_next - y).detach()
             y = y_next
-            et = time.time()
-            iter_time = et - st
-            recorder.append_iter_time(iter_time)
-            elapsed_time += iter_time
 
             x, _ = self.radial_point(y, self.problem.radial_dual_objective(y, self.hom_map))
             split = _constraint_violation_split(self.problem, x)
             objective = self.problem.objective_x(x)
+            iter_time = synchronized_perf_counter(runtime_device) - st
+            recorder.append_iter_time(iter_time)
+            elapsed_time += iter_time
             recorder.record_state(
                 objective,
                 split["full_violation"],
                 decision=x,
+                **split,
             )
             printed_verbose_header = _write_verbose_iteration_row(
                 tqdm.write,
@@ -136,10 +142,9 @@ class RadialDualOptimizer(BaseOptimizer):
                         break
             elif self.convergence_metric is not None:
                 raise ValueError(f"Unsupported convergence_metric: {self.convergence_metric}")
-        st = time.time()
+        st = synchronized_perf_counter(runtime_device)
         x_opt, _ = self.radial_point(y, self.problem.radial_dual_objective(y, self.hom_map))
-        et = time.time()
-        last_trans_time = et - st
+        last_trans_time = synchronized_perf_counter(runtime_device) - st
         payload = recorder.finalize()
         return OptimizerRunResult(
             final_decision=x_opt,
@@ -148,7 +153,7 @@ class RadialDualOptimizer(BaseOptimizer):
             violation_trajectory=payload["violation_traj"],
             per_iter_time=payload["per_iter_time"],
             last_trans_time=last_trans_time,
-            include_transform_time=True,
+            extra_metrics=payload_trajectory_metrics(payload),
         )
 
 

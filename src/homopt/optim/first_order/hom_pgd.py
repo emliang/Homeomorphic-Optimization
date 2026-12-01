@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import copy
 import torch
-import time
 
-from homopt.optim.base import BaseOptimizer
+from homopt.optim.base import FixedOptimizerBase
 from homopt.optim.core.config import (
     _build_algorithm_update_backend,
     _hom_nag_lookahead,
     _resolve_acceleration_config,
-    _supports_keyword,
     _validate_hom_map_gradient,
     _validate_positive_int,
     _validate_proximal_space,
@@ -19,20 +17,19 @@ from homopt.optim.core.config import (
 )
 from homopt.optim.core.constraints import _CONSTRAINT_SPLIT_TRACK_NAMES, _constraint_violation_split
 from homopt.optim.core.penalty import _quadratic_proximal_point
-from homopt.optim.core.result import OptimizerRunResult, _store_constraint_violation_split_metrics
-from homopt.optim.core.tensors import _as_problem_row, _project_to_ball, _randn_problem_row
+from homopt.optim.core.result import OptimizerRunResult, payload_trajectory_metrics
+from homopt.optim.core.tensors import _as_problem_row, _randn_problem_row
+from homopt.optim.core.transforms import HomMapRuntimeMixin
 from homopt.optim.first_order.loop import run_first_order_loop
+from homopt.utils import supports_keyword, synchronized_perf_counter
 
-class HomPGDOptimizer(BaseOptimizer):
+class HomPGDOptimizer(HomMapRuntimeMixin, FixedOptimizerBase):
     """
     Implementation of Projected Gradient Descent optimizer.
     """
     def __init__(self, problem, params, hom_map=None):
         super().__init__(problem=problem, params=params, hom_map=hom_map)
-        self.problem = problem
         self._init_optimization_params(params)
-        self.hom_map = hom_map
-        self.device = self.problem.device
 
     def _init_optimization_params(self, params):
         """Initialize all optimization-related parameters"""
@@ -49,12 +46,12 @@ class HomPGDOptimizer(BaseOptimizer):
         self.verbose_interval = int(params.get("verbose_interval", 50))
         self.opt = _build_algorithm_update_backend(params, self.acceleration_method)
         self.hom_map_gradient = _validate_hom_map_gradient(params.get('hom_map_gradient', 'explicit'))
-        self._problem_grad_z_supports_method = _supports_keyword(self.problem.gradient_objective_z, "method")
-        self._problem_grad_z_supports_x = _supports_keyword(self.problem.gradient_objective_z, "x")
-        self._problem_grad_z_supports_hom_state = _supports_keyword(self.problem.gradient_objective_z, "hom_state")
+        self._problem_grad_z_supports_method = supports_keyword(self.problem.gradient_objective_z, "method")
+        self._problem_grad_z_supports_x = supports_keyword(self.problem.gradient_objective_z, "x")
+        self._problem_grad_z_supports_hom_state = supports_keyword(self.problem.gradient_objective_z, "hom_state")
         self._hom_forward_fn = self.hom_map.forward
-        self._hom_forward_supports_method = _supports_keyword(self._hom_forward_fn, "method")
-        self._hom_forward_supports_return_state = _supports_keyword(self._hom_forward_fn, "return_state")
+        self._hom_forward_supports_method = supports_keyword(self._hom_forward_fn, "method")
+        self._hom_forward_supports_return_state = supports_keyword(self._hom_forward_fn, "return_state")
         self.use_proximal = bool(params.get('use_proximal', False))
         self.proximal_update_iterations = _validate_positive_int(
             params.get('proximal_update_iterations', 1),
@@ -70,16 +67,6 @@ class HomPGDOptimizer(BaseOptimizer):
         self.convergence_metric = params.get('convergence_metric', 'objective_change')
         self.objective_change_threshold = params.get('objective_change_threshold', self.convergence_threshold)
         self.min_iterations = int(params.get('min_iterations', 1))
-
-    def _hom_forward(self, z):
-        if self._hom_forward_supports_method:
-            return self._hom_forward_fn(z, method=self.hom_map_gradient)
-        return self._hom_forward_fn(z)
-
-    def _hom_forward_with_state(self, z):
-        if self._hom_forward_supports_return_state:
-            return self._hom_forward_fn(z, method=self.hom_map_gradient, return_state=True)
-        return self._hom_forward(z), None
 
     def _proximal_gradient_z(self, z, z_center, x_center, x_current=None, hom_state_current=None):
         if self.proximal_coef == 0:
@@ -103,12 +90,10 @@ class HomPGDOptimizer(BaseOptimizer):
         prob_dim = self.problem.nvar
 
         if initial_point is None:
-            if seed is not None:
-                torch.manual_seed(seed)
-            x = _randn_problem_row(self.problem, prob_dim, device=self.device)
+            x = _randn_problem_row(self.problem, prob_dim, device=self.device, seed=seed)
         else:
             x = _as_problem_row(self.problem, initial_point, device=self.device)
-        init_transform_start = time.perf_counter()
+        init_transform_start = synchronized_perf_counter(self.device)
         point = hom_inverse(x)
         initial_split = _constraint_violation_split(self.problem, x)
 
@@ -127,7 +112,7 @@ class HomPGDOptimizer(BaseOptimizer):
             if self.proximal_space == "x"
             else None
         )
-        self.last_initial_transform_time = time.perf_counter() - init_transform_start
+        initial_transform_time = synchronized_perf_counter(self.device) - init_transform_start
 
         def _accelerated_point(point, prev_point, iteration):
             del prev_point, iteration
@@ -234,13 +219,17 @@ class HomPGDOptimizer(BaseOptimizer):
             require_feasible_for_objective_change=True,
         )
 
-        st = time.perf_counter()
+        st = synchronized_perf_counter(self.device)
         x_opt = hom_forward(point_proj)
-        et = time.perf_counter()
-        last_trans_time = et - st
-        self.last_final_transform_time = last_trans_time
-        self.last_z_trajectory = payload.get("z_trajectory")
-        _store_constraint_violation_split_metrics(self, payload)
+        last_trans_time = synchronized_perf_counter(self.device) - st
+        metrics = payload_trajectory_metrics(payload)
+        metrics.update(
+            {
+                "initial_transform_time": float(initial_transform_time),
+                "final_transform_time": float(last_trans_time),
+                "hom_map_gradient": self.hom_map_gradient,
+            }
+        )
         return OptimizerRunResult(
             final_decision=x_opt,
             decision_trajectory=payload["decision_trajectory"],
@@ -249,14 +238,7 @@ class HomPGDOptimizer(BaseOptimizer):
             per_iter_time=payload["per_iter_time"],
             last_trans_time=last_trans_time,
             latent_trajectory=payload.get("z_trajectory"),
-            include_transform_time=True,
+            extra_metrics=metrics,
         )
-
-    def project_to_ball(self, z):
-        """Project points onto the unit ball."""
-        return _project_to_ball(z, self.hom_map.p_norm)
-
-
-
 
 __all__ = ["HomPGDOptimizer"]

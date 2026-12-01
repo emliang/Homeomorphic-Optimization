@@ -1,4 +1,4 @@
-"""Exact-solver caching helpers used by optimizers."""
+"""Exact-solver caching helpers used by optimizer integrations."""
 
 from __future__ import annotations
 
@@ -20,10 +20,13 @@ def _extract_exact_solution(result):
 
 
 def _cached_exact_solver(owner, solver_kind):
+    """Reuse a backend only while its owning fixed problem is unchanged."""
+
     cache = getattr(owner, "_exact_solver_cache", None)
-    if cache is None:
+    if cache is None or getattr(owner, "_exact_solver_problem", None) is not owner.problem:
         cache = {}
         owner._exact_solver_cache = cache
+        owner._exact_solver_problem = owner.problem
     if solver_kind not in cache:
         ConvexSolver, MaxCutSolver = _load_solver_classes()
         if solver_kind == "convex":

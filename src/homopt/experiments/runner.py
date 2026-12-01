@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from time import perf_counter
 
+from homopt.utils import canonicalize_identity, synchronized_perf_counter
 from .results import ExperimentResult, save_result
 
 
@@ -37,10 +37,29 @@ def _normalize_payload_dict(name, payload):
     )
 
 
-def run_and_record(name, run_fn, output_dir, config=None, context=None):
-    start = perf_counter()
+def _merge_context(payload_context, runtime_context):
+    merged = dict(payload_context or {})
+    for key, value in dict(runtime_context or {}).items():
+        if key in merged and canonicalize_identity(merged[key]) != canonicalize_identity(value):
+            raise ValueError(
+                f"Experiment context conflict for {key!r}: "
+                "the workload and entrypoint reported different values."
+            )
+        merged[key] = value
+    return merged
+
+
+def run_and_record(name, run_fn, output_dir, config=None, context=None, config_builder=None):
+    if config is not None and config_builder is not None:
+        raise ValueError("Pass either config or config_builder to run_and_record, not both.")
+    runtime_context = dict(context or {})
+    runtime_device = runtime_context.get(
+        "effective_device",
+        runtime_context.get("device"),
+    )
+    start = synchronized_perf_counter(runtime_device)
     payload = run_fn()
-    elapsed = perf_counter() - start
+    elapsed = synchronized_perf_counter(runtime_device) - start
 
     if isinstance(payload, ExperimentResult):
         result = payload
@@ -49,8 +68,12 @@ def run_and_record(name, run_fn, output_dir, config=None, context=None):
     else:
         raise TypeError('run_fn must return ExperimentResult or dict')
 
-    if context is not None:
-        result.context = dict(context)
+    result.context = _merge_context(result.context, context)
+    if "elapsed_sec" in result.metrics:
+        raise ValueError(
+            "Experiment metric 'elapsed_sec' is reserved for run_and_record wall-clock timing."
+        )
     result.metrics['elapsed_sec'] = elapsed
-    save_result(result, Path(output_dir), config=config)
+    resolved_config = config_builder(result) if config_builder is not None else config
+    save_result(result, Path(output_dir), config=resolved_config)
     return result

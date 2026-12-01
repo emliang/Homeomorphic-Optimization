@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import copy
 import torch
 
-from homopt.optim.base import BaseOptimizer
+from homopt.optim.base import FixedOptimizerBase
 from homopt.optim.core.config import (
     _build_algorithm_update_backend,
     _nag_lookahead,
@@ -17,21 +16,19 @@ from homopt.optim.core.constraints import (
     _constraint_violation,
     _constraint_violation_split,
 )
-from homopt.optim.core.oracles import _project_problem_point
-from homopt.optim.core.result import OptimizerRunResult, _store_constraint_violation_split_metrics
-from homopt.optim.core.tensors import _as_problem_row, _project_to_ball, _randn_problem_row
+from homopt.optim.core.result import OptimizerRunResult, payload_trajectory_metrics
+from homopt.optim.core.tensors import _as_problem_row, _randn_problem_row
+from homopt.optim.core.transforms import LatentBallProjectionMixin
 from homopt.optim.first_order.loop import run_first_order_loop
+from homopt.optim.first_order.oracles import _project_problem_point, _resolve_oracle_configs
 
-class PGDOptimizer(BaseOptimizer):
+class PGDOptimizer(LatentBallProjectionMixin, FixedOptimizerBase):
     """
     Implementation of Projected Gradient Descent optimizer.
     """
     def __init__(self, problem, params, hom_map=None):
         super().__init__(problem=problem, params=params, hom_map=hom_map)
-        self.problem = problem
         self._init_optimization_params(params)
-        self.hom_map = hom_map
-        self.device = self.problem.device
 
     def _init_optimization_params(self, params):
         """Initialize all optimization-related parameters"""
@@ -50,18 +47,16 @@ class PGDOptimizer(BaseOptimizer):
         self.convergence_metric = params.get('convergence_metric', 'objective_change')
         self.objective_change_threshold = params.get('objective_change_threshold', self.convergence_threshold)
         self.min_iterations = int(params.get('min_iterations', 1))
-        if 'projection_subproblem' not in params:
-            raise KeyError("PGD requires explicit projection_subproblem config.")
-        self.projection_subproblem_params = copy.deepcopy(params['projection_subproblem'])
+        self.projection_subproblem_params, self.projection_solver_config = _resolve_oracle_configs(
+            self.problem, params, oracle="projection"
+        )
 
     def optimize(self, initial_point=None, verbose=False, seed=2025):
         should_track_traj = self.problem.nvar == 2
         prob_dim = self.problem.nvar
 
         if initial_point is None:
-            if seed is not None:
-                torch.manual_seed(seed)
-            x = _randn_problem_row(self.problem, prob_dim, device=self.device)
+            x = _randn_problem_row(self.problem, prob_dim, device=self.device, seed=seed)
         else:
             x = _as_problem_row(self.problem, initial_point, device=self.device)
         initial_split = _constraint_violation_split(self.problem, x)
@@ -125,21 +120,17 @@ class PGDOptimizer(BaseOptimizer):
             min_iterations=self.min_iterations,
             require_feasible_for_objective_change=True,
         )
-        _store_constraint_violation_split_metrics(self, payload)
         return OptimizerRunResult(
             final_decision=point_proj,
             decision_trajectory=payload["decision_trajectory"],
             objective_trajectory=payload["objective_traj"],
             violation_trajectory=payload["violation_traj"],
             per_iter_time=payload["per_iter_time"],
+            extra_metrics=payload_trajectory_metrics(payload),
         )
 
-    def project_to_ball(self, z):
-        """Project points onto the unit ball."""
-        return _project_to_ball(z, self.hom_map.p_norm)
-
     def project_to_set(self, x_init):
-        """Project point onto general set using augmented Lagrangian method."""
+        """Project points outside the feasibility tolerance using the problem's oracle."""
         if _constraint_violation(self.problem, x_init, equality_only=False).max() > self.convergence_threshold:
             return _project_problem_point(
                 self,

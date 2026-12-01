@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from time import perf_counter
 
 import numpy as np
 import torch
 
-from homopt.problems.jcc.opf import _as_numpy, _as_tensor
+from homopt.problems import require_fixed_problem
+from homopt.problems.binding import bind_problem_instance
+from homopt.problems.jcc.opf import JCCDCOPFProblem, _as_numpy, _as_tensor
 from homopt.solvers.common import _normalized_exact_solver_result
 from homopt.solvers.cvxpy import CVXPY_INTEGER_SOLVER_PRIORITY, CVXPY_SOLVER_PRIORITY, _solve_cvxpy_problem
 
@@ -36,11 +39,32 @@ def _solve_jcc_cvxpy_problem(prob, cp_mod, config, *, solver_priority=CVXPY_SOLV
     )
 
 
-def _evaluate_scenario_feasibility(problem, x_opt):
+def _required_feasible_scenarios(problem):
+    return int(math.ceil(int(problem.n_scenarios) * (1.0 - float(problem.config["epsilon"]))))
+
+
+def _evaluate_exact_chance(problem, x_opt):
+    """Evaluate a solver decision with the bound problem's canonical chance metric."""
+
     device = getattr(problem, "device", None)
-    x_tensor = _as_tensor(x_opt, device=device).view(1, -1)
-    scenario_feasibility = problem.compute_scenario_feasibility(x_tensor)
-    return float(scenario_feasibility.mean().item())
+    dtype = getattr(problem, "dtype", None)
+    x_tensor = _as_tensor(x_opt, device=device, dtype=dtype).view(1, -1)
+    with torch.no_grad():
+        metrics = problem.evaluate_chance_x(x_tensor)
+    scenario_feasibility = metrics["scenario_feasibility"]
+    n_feasible = int(scenario_feasibility.sum().item())
+    required = _required_feasible_scenarios(problem)
+    feasibility_rate = n_feasible / int(problem.n_scenarios)
+    return {
+        "feasibility_rate": feasibility_rate,
+        "chance_violation": max(
+            0.0,
+            (1.0 - float(problem.config["epsilon"])) - feasibility_rate,
+        ),
+        "chance_constraint_satisfied": bool(n_feasible >= required),
+        "n_feasible_scenarios": n_feasible,
+        "required_feasible_scenarios": required,
+    }
 
 
 def _build_gen_to_bus_matrix(problem):
@@ -117,6 +141,36 @@ class _JCCCVXPYModelBuilder:
 
 
 class _BaseJCCSolverMixin:
+    _solver_priority = CVXPY_SOLVER_PRIORITY
+
+    def _build_model(self):
+        self.n_scenarios = self.problem.n_scenarios
+        self.model = _JCCCVXPYModelBuilder(self.problem, self.cp)
+        self._create_variables()
+        self._create_objective()
+        self._create_constraints()
+
+    def _create_objective(self):
+        self.objective = self.model.build_objective(self.cp, self.P_g, self.p_slack)
+
+    def _apply_warm_start(self, warm_start):
+        if warm_start is not None and "x" in warm_start:
+            self.P_g.value = warm_start["x"]
+
+    def solve(self, warm_start=None):
+        prob = self.cp.Problem(self.objective, self.constraints)
+        self._apply_warm_start(warm_start)
+        try:
+            _solve_jcc_cvxpy_problem(
+                prob,
+                self.cp,
+                self.config,
+                solver_priority=self._solver_priority,
+            )
+        except Exception:
+            return self._create_failed_result()
+        return self._extract_results(prob)
+
     def solve_result(self, solve_type="opt", x_init=None, solver=None, options=None):
         if solve_type not in {"opt", "initialized_opt"}:
             raise ValueError(f"Unsupported JCC solve_type: {solve_type}")
@@ -137,14 +191,16 @@ class _BaseJCCSolverMixin:
             runtime_total = perf_counter() - start
         finally:
             self.config = original_config
+        exact = None
+        if raw.get("x_optimal") is not None:
+            exact = _evaluate_exact_chance(self.problem, raw["x_optimal"])
+            raw.update(exact)
         return _normalized_exact_solver_result(
             solution=raw.get("x_optimal"),
             status=raw.get("status", "unknown"),
             objective=raw.get("objective_value"),
             runtime_total=runtime_total,
-            violation=None
-            if raw.get("feasibility_rate") is None
-            else max(0.0, (1.0 - float(raw["feasibility_rate"])) - float(self.problem.config["epsilon"])),
+            violation=None if exact is None else exact["chance_violation"],
             feasible=raw.get("chance_constraint_satisfied"),
             extras={k: v for k, v in raw.items() if k not in {"x_optimal", "status", "objective_value"}},
         )
@@ -153,7 +209,10 @@ class _BaseJCCSolverMixin:
 class JCCDCOPFSolver(_BaseJCCSolverMixin):
     """CVXPY-based solver using a big-M formulation with binary variables."""
 
+    _solver_priority = CVXPY_INTEGER_SOLVER_PRIORITY
+
     def __init__(self, problem, solver_config=None):
+        problem = require_fixed_problem(problem, consumer="JCC DC-OPF mixed-integer solver")
         self.cp = _require_cvxpy()
         self.problem = problem
         self.config = {
@@ -166,11 +225,7 @@ class JCCDCOPFSolver(_BaseJCCSolverMixin):
         }
         self.M = self.config["M"]
         self.n_vars = problem.n_gen_vars + problem.n_angle_vars
-        self.n_scenarios = problem.n_scenarios
-        self.model = _JCCCVXPYModelBuilder(problem, self.cp)
-        self._create_variables()
-        self._create_objective()
-        self._create_constraints()
+        self._build_model()
 
     def _create_variables(self):
         cp = self.cp
@@ -179,13 +234,10 @@ class JCCDCOPFSolver(_BaseJCCSolverMixin):
         self.p_slack = cp.Variable(self.n_scenarios, name="p_slack")
         self.theta = cp.Variable((self.n_scenarios, self.problem.n_bus - 1), name="theta")
 
-    def _create_objective(self):
-        self.objective = self.model.build_objective(self.cp, self.P_g, self.p_slack)
-
     def _create_constraints(self):
         cp = self.cp
         self.constraints = []
-        self.constraints.append(cp.sum(self.z) >= self.n_scenarios * (1 - self.problem.config["epsilon"]))
+        self.constraints.append(cp.sum(self.z) >= _required_feasible_scenarios(self.problem))
 
         for scenario_idx in range(self.n_scenarios):
             self.model.add_scenario_balance_theta_constraints(
@@ -211,39 +263,34 @@ class JCCDCOPFSolver(_BaseJCCSolverMixin):
                 ]
             )
 
-    def solve(self, warm_start=None):
-        prob = self.cp.Problem(self.objective, self.constraints)
+    def _apply_warm_start(self, warm_start):
+        super()._apply_warm_start(warm_start)
         if warm_start is not None:
-            if "x" in warm_start:
-                self.P_g.value = warm_start["x"]
             if "z" in warm_start:
                 self.z.value = warm_start["z"]
             if "p_slack" in warm_start:
                 self.p_slack.value = warm_start["p_slack"]
-        try:
-            _solve_jcc_cvxpy_problem(prob, self.cp, self.config, solver_priority=CVXPY_INTEGER_SOLVER_PRIORITY)
-        except Exception:
-            return self._create_failed_result()
-        return self._extract_results(prob)
 
     def _extract_results(self, prob):
         if prob.status not in ["optimal", "optimal_inaccurate"]:
             return self._create_failed_result()
+        x_opt = self.P_g.value
+        if x_opt is None:
+            return self._create_failed_result()
         z_opt = self.z.value
-        feasibility_rate = np.mean(z_opt) if z_opt is not None else 0.0
+        selected_scenario_rate = float(np.mean(z_opt)) if z_opt is not None else 0.0
+        exact = _evaluate_exact_chance(self.problem, x_opt)
         return {
             "status": prob.status,
             "optimal": prob.status == "optimal",
             "objective_value": prob.value,
-            "x_optimal": self.P_g.value,
-            "P_g_optimal": self.P_g.value,
+            "x_optimal": x_opt,
+            "P_g_optimal": x_opt,
             "theta_optimal": self.theta.value,
             "p_slack_optimal": self.p_slack.value,
             "z_optimal": z_opt,
-            "feasibility_rate": feasibility_rate,
-            "chance_constraint_satisfied": feasibility_rate >= (1 - self.problem.config["epsilon"]),
-            "n_feasible_scenarios": int(np.sum(z_opt)) if z_opt is not None else 0,
-            "required_feasible_scenarios": int(self.n_scenarios * (1 - self.problem.config["epsilon"])),
+            "selected_scenario_rate": selected_scenario_rate,
+            **exact,
         }
 
     def _create_failed_result(self):
@@ -256,10 +303,12 @@ class JCCDCOPFSolver(_BaseJCCSolverMixin):
             "theta_optimal": None,
             "p_slack_optimal": None,
             "z_optimal": None,
+            "selected_scenario_rate": 0.0,
             "feasibility_rate": 0.0,
+            "chance_violation": 1.0 - float(self.problem.config["epsilon"]),
             "chance_constraint_satisfied": False,
             "n_feasible_scenarios": 0,
-            "required_feasible_scenarios": int(self.n_scenarios * (1 - self.problem.config["epsilon"])),
+            "required_feasible_scenarios": _required_feasible_scenarios(self.problem),
         }
 
 
@@ -267,6 +316,7 @@ class JCCDCOPFCVaRSolver(_BaseJCCSolverMixin):
     """CVXPY CVaR convex approximation baseline for JCC-DC-OPF."""
 
     def __init__(self, problem, solver_config=None):
+        problem = require_fixed_problem(problem, consumer="JCC DC-OPF CVaR solver")
         self.cp = _require_cvxpy()
         self.problem = problem
         self.config = {
@@ -277,11 +327,7 @@ class JCCDCOPFCVaRSolver(_BaseJCCSolverMixin):
             "epsilon": float(problem.config["epsilon"]),
             **(solver_config or {}),
         }
-        self.n_scenarios = problem.n_scenarios
-        self.model = _JCCCVXPYModelBuilder(problem, self.cp)
-        self._create_variables()
-        self._create_objective()
-        self._create_constraints()
+        self._build_model()
 
     def _create_variables(self):
         cp = self.cp
@@ -292,9 +338,6 @@ class JCCDCOPFCVaRSolver(_BaseJCCSolverMixin):
         self.xi = cp.Variable(self.n_scenarios, name="xi")
         self.eta = cp.Variable(name="eta")
         self.u = cp.Variable(self.n_scenarios, nonneg=True, name="u")
-
-    def _create_objective(self):
-        self.objective = self.model.build_objective(self.cp, self.P_g, self.p_slack)
 
     def _create_constraints(self):
         cp = self.cp
@@ -331,23 +374,13 @@ class JCCDCOPFCVaRSolver(_BaseJCCSolverMixin):
             ]
         )
 
-    def solve(self, warm_start=None):
-        prob = self.cp.Problem(self.objective, self.constraints)
-        if warm_start is not None and "x" in warm_start:
-            self.P_g.value = warm_start["x"]
-        try:
-            _solve_jcc_cvxpy_problem(prob, self.cp, self.config)
-        except Exception:
-            return self._create_failed_result()
-        return self._extract_results(prob)
-
     def _extract_results(self, prob):
         if prob.status not in ["optimal", "optimal_inaccurate"]:
             return self._create_failed_result()
         x_opt = self.P_g.value
         if x_opt is None:
             return self._create_failed_result()
-        feasibility_rate = _evaluate_scenario_feasibility(self.problem, x_opt)
+        exact = _evaluate_exact_chance(self.problem, x_opt)
         return {
             "status": prob.status,
             "optimal": prob.status == "optimal",
@@ -359,10 +392,7 @@ class JCCDCOPFCVaRSolver(_BaseJCCSolverMixin):
             "xi_optimal": self.xi.value,
             "eta_optimal": self.eta.value,
             "u_optimal": self.u.value,
-            "feasibility_rate": feasibility_rate,
-            "chance_constraint_satisfied": feasibility_rate >= (1 - self.problem.config["epsilon"]),
-            "n_feasible_scenarios": int(round(feasibility_rate * self.n_scenarios)),
-            "required_feasible_scenarios": int(self.n_scenarios * (1 - self.problem.config["epsilon"])),
+            **exact,
         }
 
     def _create_failed_result(self):
@@ -378,9 +408,10 @@ class JCCDCOPFCVaRSolver(_BaseJCCSolverMixin):
             "eta_optimal": None,
             "u_optimal": None,
             "feasibility_rate": 0.0,
+            "chance_violation": 1.0 - float(self.problem.config["epsilon"]),
             "chance_constraint_satisfied": False,
             "n_feasible_scenarios": 0,
-            "required_feasible_scenarios": int(self.n_scenarios * (1 - self.problem.config["epsilon"])),
+            "required_feasible_scenarios": _required_feasible_scenarios(self.problem),
         }
 
 
@@ -388,6 +419,7 @@ class JCCDCOPFRobustScenarioSolver(_BaseJCCSolverMixin):
     """CVXPY robust-scenario baseline enforcing all sampled scenarios."""
 
     def __init__(self, problem, solver_config=None):
+        problem = require_fixed_problem(problem, consumer="JCC DC-OPF robust-scenario solver")
         self.cp = _require_cvxpy()
         self.problem = problem
         self.config = {
@@ -397,20 +429,13 @@ class JCCDCOPFRobustScenarioSolver(_BaseJCCSolverMixin):
             "time_limit_sec": 600.0,
             **(solver_config or {}),
         }
-        self.n_scenarios = problem.n_scenarios
-        self.model = _JCCCVXPYModelBuilder(problem, self.cp)
-        self._create_variables()
-        self._create_objective()
-        self._create_constraints()
+        self._build_model()
 
     def _create_variables(self):
         cp = self.cp
         self.P_g = cp.Variable(self.problem.n_gen_vars, name="P_g")
         self.p_slack = cp.Variable(self.n_scenarios, name="p_slack")
         self.theta = cp.Variable((self.n_scenarios, self.problem.n_bus - 1), name="theta")
-
-    def _create_objective(self):
-        self.objective = self.model.build_objective(self.cp, self.P_g, self.p_slack)
 
     def _create_constraints(self):
         self.constraints = []
@@ -434,23 +459,13 @@ class JCCDCOPFRobustScenarioSolver(_BaseJCCSolverMixin):
                 ]
             )
 
-    def solve(self, warm_start=None):
-        prob = self.cp.Problem(self.objective, self.constraints)
-        if warm_start is not None and "x" in warm_start:
-            self.P_g.value = warm_start["x"]
-        try:
-            _solve_jcc_cvxpy_problem(prob, self.cp, self.config)
-        except Exception:
-            return self._create_failed_result()
-        return self._extract_results(prob)
-
     def _extract_results(self, prob):
         if prob.status not in ["optimal", "optimal_inaccurate"]:
             return self._create_failed_result()
         x_opt = self.P_g.value
         if x_opt is None:
             return self._create_failed_result()
-        feasibility_rate = _evaluate_scenario_feasibility(self.problem, x_opt)
+        exact = _evaluate_exact_chance(self.problem, x_opt)
         return {
             "status": prob.status,
             "optimal": prob.status == "optimal",
@@ -459,10 +474,7 @@ class JCCDCOPFRobustScenarioSolver(_BaseJCCSolverMixin):
             "P_g_optimal": x_opt,
             "theta_optimal": self.theta.value,
             "p_slack_optimal": self.p_slack.value,
-            "feasibility_rate": feasibility_rate,
-            "chance_constraint_satisfied": feasibility_rate >= (1 - self.problem.config["epsilon"]),
-            "n_feasible_scenarios": int(round(feasibility_rate * self.n_scenarios)),
-            "required_feasible_scenarios": int(self.n_scenarios * (1 - self.problem.config["epsilon"])),
+            **exact,
         }
 
     def _create_failed_result(self):
@@ -475,10 +487,25 @@ class JCCDCOPFRobustScenarioSolver(_BaseJCCSolverMixin):
             "theta_optimal": None,
             "p_slack_optimal": None,
             "feasibility_rate": 0.0,
+            "chance_violation": 1.0 - float(self.problem.config["epsilon"]),
             "chance_constraint_satisfied": False,
             "n_feasible_scenarios": 0,
-            "required_feasible_scenarios": int(self.n_scenarios * (1 - self.problem.config["epsilon"])),
+            "required_feasible_scenarios": _required_feasible_scenarios(self.problem),
         }
+
+
+def solve_jcc_dcopt(num_bus=30, problem_config=None, solver_config=None):
+    """Build, bind, and solve one JCC DC-OPF problem instance."""
+
+    problem_family = JCCDCOPFProblem(num_bus=num_bus, config=problem_config)
+    instance_batch = problem_family.sample_instance_batch(
+        n_instances=1,
+        seed=int(problem_family.config["seed"]),
+    )
+    problem = bind_problem_instance(problem_family, instance_batch.get_instance(0))
+    solver = JCCDCOPFSolver(problem, solver_config=solver_config)
+    results = solver.solve()
+    return problem, solver, results
 
 
 
@@ -487,4 +514,5 @@ __all__ = [
     "JCCDCOPFCVaRSolver",
     "JCCDCOPFRobustScenarioSolver",
     "JCCDCOPFSolver",
+    "solve_jcc_dcopt",
 ]

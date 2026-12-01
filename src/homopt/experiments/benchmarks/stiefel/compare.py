@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import copy
 import warnings
-
-import numpy as np
+from dataclasses import dataclass
 
 from homopt.records.artifacts import (
     artifact_ref,
     build_benchmark_payload,
     build_visualize_only_benchmark_payload,
+    load_incremental_comparison_manifest,
     load_visualize_only_comparison_artifacts,
+    read_method_mapping_configs,
+    ordered_algorithm_subset,
     save_incremental_comparison_artifacts,
+    validate_incremental_comparison_artifacts,
 )
 from homopt.experiments.common.reports import (
     constraint_violation_summary,
@@ -21,14 +24,18 @@ from homopt.experiments.common.reports import (
     objective_summary,
     summarize_single_problem_run_record,
 )
-from homopt.experiments.common.comparison import build_comparison_views, summarize_comparison_rows_by_method
+from homopt.records.comparison import (
+    build_comparison_views,
+    make_single_instance_summary_row,
+    summarize_comparison_rows_by_method,
+)
 from homopt.experiments.common.config import (
     align_outer_iterations_with_max_iterations,
     enforce_alm_outer_iteration_budget,
-    merged,
     normalize_algorithm_config_group,
     normalize_alm_common_config_groups,
     normalize_single_common_config,
+    resolve_hom_mapping_config_groups,
 )
 from homopt.experiments.common.labels import STIEFEL_METHOD_LABELS
 from homopt.experiments.common.naming import labeled_artifact_prefix, scale_label
@@ -36,9 +43,11 @@ from homopt.optim import (
     StiefelALMEQPGDOptimizer,
     StiefelRetractionALMOptimizer,
     StiefelRetractionOptimizer,
+    execute_fixed_optimizer,
     run_algorithm,
 )
 from homopt.solvers import StiefelPyomoIPOPTSolver
+from homopt.utils import stable_fingerprint
 from homopt.viz import save_comparison_visualizations
 
 from .setup import (
@@ -49,6 +58,7 @@ from .setup import (
     save_stiefel_reference_cache,
     stiefel_reference_cache_key,
     stiefel_reference_cache_path,
+    stiefel_reference_solver_params,
 )
 
 
@@ -58,7 +68,6 @@ STIEFEL_PLOT_ALGORITHM_ORDER = [
     "ALM",
     "Prox-ALM",
     "ALM-EQ-PGD",
-    "StiefelRetraction",
     "StiefelRetractionPenalty",
     "StiefelRetractionALM",
     "Hom-ALM",
@@ -74,57 +83,120 @@ STIEFEL_OPTIMIZER_ALGORITHMS = {
     "Prox-Hom-ALM",
 }
 STIEFEL_HOM_OPTIMIZER_ALGORITHMS = {"Hom-ALM", "Prox-Hom-ALM"}
+_STIEFEL_MAPPING_CONFIG_SCHEMA = "stiefel_method_owned_mapping_v5"
+
+
+def _stiefel_mapping_defaults():
+    """Return the historical GaugeMap behavior as explicit method settings."""
+
+    return {
+        "x_origin": "zero",
+        "hom_p_norm": 2,
+        "smooth": False,
+        "hom_map_smooth_scope": "all",
+        "hom_map_smooth_tie_tol": 1e-7,
+        "hom_map_smooth_temperature": 1e-4,
+        # Stiefel previously used GaugeMap's fixed 60-iteration boundary
+        # search with no epsilon stopping criterion.  Keep that behavior while
+        # recording it explicitly for every Hom-method record.
+        "general_bisection_epsilon": None,
+        "general_bisection_max_iterations": 60,
+    }
 
 
 def _deepcopy_dict(value):
     return copy.deepcopy(value or {})
 
 
-def _algorithm_config(params):
-    return normalize_algorithm_config_group(
+@dataclass(frozen=True)
+class _ResolvedStiefelConfig:
+    common: dict
+    outer: dict
+    inner: dict
+    algorithms: dict
+
+
+def _resolve_stiefel_mapping_config(params, algorithms):
+    """Resolve the canonical GaugeMap configuration owned by each Hom method."""
+
+    if "mapping" in params:
+        raise ValueError("'mapping' is retired; use method-keyed mapping_config instead.")
+
+    for name, config in dict(params.get("algorithm_config") or {}).items():
+        if isinstance(config, dict) and "x_origin" in config:
+            raise ValueError(
+                f"algorithm_config for {name} contains map-only key 'x_origin'. "
+                "Move it to mapping_config."
+            )
+    if "x_origin" in dict(params.get("common_config") or {}):
+        raise ValueError("common_config contains map-only key 'x_origin'. Move it to mapping_config.")
+
+    return resolve_hom_mapping_config_groups(
+        algorithms=algorithms,
+        common_config=params.get("common_config"),
         algorithm_config=params.get("algorithm_config"),
+        mapping_config=params.get("mapping_config"),
+        defaults=_stiefel_mapping_defaults(),
+        extra_mapping_config_keys={"x_origin"},
     )
 
 
-def _outer_config(params):
+def _with_resolved_stiefel_mapping_config(params, algorithms):
+    """Return a copy whose optimizer groups exclude map-only controls."""
+
+    resolution = _resolve_stiefel_mapping_config(params, algorithms)
+    effective_params = copy.deepcopy(params)
+    effective_params["common_config"] = resolution["common_config"]
+    effective_params["algorithm_config"] = resolution["algorithm_config"]
+    effective_params["mapping_config"] = resolution["mapping_config"]
+    return effective_params, resolution
+
+
+def _resolve_stiefel_config(params):
     common = normalize_single_common_config(common_config=params["common_config"])
-    outer_defaults = {
-        "learning_rate": common["learning_rate"],
-        "outer_stepsize_rule": common["stepsize_rule"],
-        "outer_lr_decay": common["lr_decay"],
-        "min_lr": common["min_lr"],
-    }
     outer_common = align_outer_iterations_with_max_iterations(
         params["outer_common"],
         max_iterations=params["max_iterations"],
     )
-    outer, _ = normalize_alm_common_config_groups(
+    outer, inner = normalize_alm_common_config_groups(
         outer_common=outer_common,
         inner_solver_common=params.get("inner_solver_common"),
     )
-    return merged(outer_defaults, outer)
-
-
-def _inner_config(params):
-    _, inner = normalize_alm_common_config_groups(
-        outer_common=align_outer_iterations_with_max_iterations(
-            params["outer_common"],
-            max_iterations=params["max_iterations"],
-        ),
-        inner_solver_common=params["inner_solver_common"],
+    algorithms = normalize_algorithm_config_group(
+        algorithm_config=params.get("algorithm_config"),
     )
-    return inner
+    return _ResolvedStiefelConfig(
+        common=common,
+        outer=outer,
+        inner=inner,
+        algorithms=algorithms,
+    )
 
 
 def _visualization_prefix(params):
     return labeled_artifact_prefix("stiefel", params, explicit_prefix=params.get("visualization_prefix"))
 
 
-def _plot_stiefel_records(problem, records, algorithms, output_dir, params, *, reference_objective=None):
+def _plot_stiefel_records(
+    problem,
+    records,
+    algorithms,
+    output_dir,
+    params,
+    resolved_config=None,
+    *,
+    reference_objective=None,
+):
     if not params.get("visualize", False) or output_dir is None:
         return {}
-    plot_algorithms = [algorithm for algorithm in STIEFEL_PLOT_ALGORITHM_ORDER if algorithm in records]
-    plot_algorithms.extend(algorithm for algorithm in algorithms if algorithm in records and algorithm not in plot_algorithms)
+    resolved_config = resolved_config or _resolve_stiefel_config(params)
+    preferred_order = params.get("plot_algorithm_order")
+    if preferred_order is None:
+        preferred_order = STIEFEL_PLOT_ALGORITHM_ORDER
+    plot_algorithms = ordered_algorithm_subset(
+        [algorithm for algorithm in algorithms if algorithm in records],
+        preferred_order,
+    )
     return save_comparison_visualizations(
         problem=problem,
         records=records,
@@ -133,16 +205,17 @@ def _plot_stiefel_records(problem, records, algorithms, output_dir, params, *, r
         prefix=_visualization_prefix(params),
         reference_objective=reference_objective,
         reference_label="IPOPT",
-        method_labels=STIEFEL_PLOT_LABELS,
+        method_labels={**STIEFEL_PLOT_LABELS, **(params.get("method_labels") or {})},
         runtime_metric="outer_per_iter_time",
-        violation_y_min=float(_outer_config(params)["convergence_threshold"]),
+        violation_y_min=float(resolved_config.outer["convergence_threshold"]),
         show_convergence_legend=bool(params.get("show_convergence_legend", True)),
     )
 
 
-def _build_alm_params(params):
-    outer = _outer_config(params)
-    inner = _inner_config(params)
+def _build_alm_params(params, resolved_config=None):
+    resolved_config = resolved_config or _resolve_stiefel_config(params)
+    outer = resolved_config.outer
+    inner = resolved_config.inner
     base = {
         "max_running_time": outer["max_running_time"],
         "outer_iterations": outer["outer_iterations"],
@@ -166,7 +239,7 @@ def _build_alm_params(params):
     }
     base.update(inner)
 
-    algorithm_config = _algorithm_config(params)
+    algorithm_config = resolved_config.algorithms
     penalty = _deepcopy_dict(base)
     penalty.update(algorithm_config.get("Penalty", {}))
     prox_penalty = _deepcopy_dict(base)
@@ -215,42 +288,24 @@ def _build_alm_params(params):
     return alm_params
 
 
-def _effective_stiefel_inner_iterations(params):
-    inner = _inner_config(params)
+def _effective_stiefel_inner_iterations(resolved_config):
+    inner = resolved_config.inner
     rule = str(inner["inner_stopping_rule"]).lower()
     if rule == "adaptive":
         return int(inner["inner_iterations_max"])
     return int(inner["inner_iterations"])
 
 
-def _stiefel_nested_solver_base_params(params):
-    outer = _outer_config(params)
-    inner = _inner_config(params)
-    return {
-        "outer_iterations": int(outer["outer_iterations"]),
-        "inner_iterations": _effective_stiefel_inner_iterations(params),
-        "max_running_time": outer["max_running_time"],
-        "convergence_threshold": outer["convergence_threshold"],
-        "learning_rate": outer["learning_rate"],
-        "stepsize_rule": inner["inner_stepsize_rule"],
-        "lr_decay": inner["inner_lr_decay"],
-        "min_lr": inner["inner_min_lr"],
-        "dual_learning_rate": outer["dual_learning_rate"],
-        "penalty_coef": outer["penalty_coef"],
-        "penalty_growth": outer["penalty_growth"],
-        "max_penalty": outer["max_penalty"],
-        "max_dual": outer["max_dual"],
-        "verbose": bool(params.get("verbose", False)),
-        "verbose_interval": params.get("verbose_interval", 50),
-    }
+def _effective_stiefel_solver_params(params, resolved_config, algorithm):
+    """Materialize the exact configuration consumed by a Stiefel solver."""
 
-
-def _stiefel_penalty_solver_base_params(params):
-    outer = _outer_config(params)
-    inner = _inner_config(params)
-    return {
+    if algorithm not in STIEFEL_NESTED_OPTIMIZERS:
+        raise ValueError(f"{algorithm!r} is not a Stiefel nested solver.")
+    outer = resolved_config.outer
+    inner = resolved_config.inner
+    solver_params = {
         "outer_iterations": int(outer["outer_iterations"]),
-        "inner_iterations": _effective_stiefel_inner_iterations(params),
+        "inner_iterations": _effective_stiefel_inner_iterations(resolved_config),
         "max_running_time": outer["max_running_time"],
         "convergence_threshold": outer["convergence_threshold"],
         "learning_rate": outer["learning_rate"],
@@ -260,52 +315,52 @@ def _stiefel_penalty_solver_base_params(params):
         "penalty_coef": outer["penalty_coef"],
         "penalty_growth": outer["penalty_growth"],
         "max_penalty": outer["max_penalty"],
+        "return_best_violation": outer["return_best_violation"],
         "verbose": bool(params.get("verbose", False)),
         "verbose_interval": params.get("verbose_interval", 50),
     }
+    if algorithm != "StiefelRetractionPenalty":
+        solver_params.update(dual_learning_rate=outer["dual_learning_rate"], max_dual=outer["max_dual"])
+    solver_params.update(_deepcopy_dict(resolved_config.algorithms.get(algorithm, {})))
+    solver_params.setdefault("seed", int(params["seed"]))
+    _enforce_stiefel_solver_outer_budget(solver_params, params, algorithm)
+    return solver_params
 
 
-def _relative_objective_gap(objective, reference_objective):
-    if objective is None or reference_objective is None:
-        return None
-    if abs(float(reference_objective)) <= 1e-12:
-        return None
-    return float(abs(float(objective) - float(reference_objective)) / abs(float(reference_objective)))
-
-
-def _solver_summary(problem, result, *, reference_objective=None):
+def _reference_summary(problem, result):
     solution = result.get("solution")
     split = constraint_violation_summary(problem, solution)
     objective = objective_summary(problem, solution).get("final_objective", result.get("objective"))
     full_violation = split.get("final_full_violation", result.get("violation"))
-    extras = result.get("extras", {})
-    summary = {
+    return {
         "final_objective": objective,
         "final_violation": full_violation,
         "final_full_violation": full_violation,
         "final_equality_violation": split.get("final_equality_violation"),
         "final_inequality_violation": split.get("final_inequality_violation"),
         "total_wall_time": result.get("runtime_total", 0.0),
-        "iterations": int(len(extras.get("objective_traj", []))),
         "status": result.get("status"),
     }
-    outer_iter_time = np.asarray(extras.get("outer_iter_time", []), dtype=float).reshape(-1)
-    if outer_iter_time.size:
-        summary["outer_iter_time"] = outer_iter_time.tolist()
-        summary["total_outer_iter_time"] = float(outer_iter_time.sum())
-        summary["mean_outer_iter_time"] = float(outer_iter_time.mean())
-        summary["total_iter_time"] = float(outer_iter_time.sum())
-    lag_gap = extras.get("final_first_order_lagrangian_gap")
-    if lag_gap is None:
-        lag_gap_traj = np.asarray(extras.get("first_order_lagrangian_gap_traj", []), dtype=float).reshape(-1)
-        if lag_gap_traj.size:
-            lag_gap = float(lag_gap_traj[-1])
-            summary["first_order_lagrangian_gap_traj"] = lag_gap_traj.tolist()
-    if lag_gap is not None:
-        summary["final_first_order_lagrangian_gap"] = float(lag_gap)
-    gap = _relative_objective_gap(objective, reference_objective)
-    if gap is not None:
-        summary["objective_gap"] = gap
+
+
+def _summarize_stiefel_iterations(problem, record, reference_objective):
+    """Use outer timing for counts and summaries while retaining scalar traces."""
+
+    extras = record.get("extras") or {}
+    outer_time = record.get("outer_iter_time", extras.get("outer_iter_time"))
+    report_record = dict(record)
+    if outer_time is not None:
+        report_record.update(iter_time=outer_time, outer_iter_time=outer_time)
+    for name in ("inner_iter_time", "final_first_order_lagrangian_gap", "first_order_lagrangian_gap_traj"):
+        if name not in report_record and name in extras:
+            report_record[name] = extras[name]
+    summary = summarize_single_problem_run_record(
+        problem, report_record, reference_objective=reference_objective, include_total_iter_time=True
+    )
+    if record.get("status") is not None:
+        summary["status"] = record["status"]
+    if outer_time is not None:
+        summary["iteration_unit"] = "outer"
     return summary
 
 
@@ -322,63 +377,76 @@ def _enforce_stiefel_solver_outer_budget(solver_params, params, algorithm):
     return solver_params
 
 
-def _run_stiefel_retraction_penalty(problem, params, init_point, algorithm="StiefelRetractionPenalty"):
-    solver = StiefelRetractionOptimizer(problem)
-    algorithm_config = _algorithm_config(params)
-    solver_params = _stiefel_penalty_solver_base_params(params)
-    solver_params.update(_deepcopy_dict(algorithm_config.get(algorithm)))
-    if algorithm == "StiefelRetraction":
-        solver_params.update(_deepcopy_dict(algorithm_config.get("StiefelRetractionPenalty", {})))
-    solver_params.setdefault("seed", int(params["seed"]))
-    _enforce_stiefel_solver_outer_budget(solver_params, params, algorithm)
-    return solver.solve_result(x_init=init_point, **solver_params)
-
-
-def _run_stiefel_retraction_alm(problem, params, init_point):
-    solver = StiefelRetractionALMOptimizer(problem)
-    algorithm_config = _algorithm_config(params)
-    solver_params = _stiefel_nested_solver_base_params(params)
-    solver_params.update(_deepcopy_dict(algorithm_config.get("StiefelRetractionALM", {})))
-    solver_params.setdefault("seed", int(params["seed"]))
-    _enforce_stiefel_solver_outer_budget(solver_params, params, "StiefelRetractionALM")
-    return solver.solve_result(x_init=init_point, **solver_params)
-
-
-def _run_stiefel_alm_eq_pgd(problem, params, init_point):
-    solver = StiefelALMEQPGDOptimizer(problem)
-    algorithm_config = _algorithm_config(params)
-    solver_params = _stiefel_nested_solver_base_params(params)
-    solver_params.update(_deepcopy_dict(algorithm_config.get("ALM-EQ-PGD", {})))
-    solver_params.setdefault("seed", int(params["seed"]))
-    _enforce_stiefel_solver_outer_budget(solver_params, params, "ALM-EQ-PGD")
-    return solver.solve_result(x_init=init_point, **solver_params)
-
-
 def _run_stiefel_ipopt(problem, params, init_point):
     solver = StiefelPyomoIPOPTSolver(problem)
-    algorithm_config = _algorithm_config(params)
-    solver_params = _deepcopy_dict(algorithm_config.get("StiefelIPOPT", {}))
-    solver_params.setdefault("seed", int(params["seed"]))
-    return solver.solve_result(x_init=init_point, **solver_params)
+    return solver.solve_result(x_init=init_point, **stiefel_reference_solver_params(params))
 
 
-STIEFEL_SOLVER_RUNNERS = {
-    "StiefelRetraction": lambda problem, params, init_point: _run_stiefel_retraction_penalty(
-        problem,
-        params,
-        init_point,
-        algorithm="StiefelRetraction",
-    ),
-    "StiefelRetractionPenalty": _run_stiefel_retraction_penalty,
-    "StiefelRetractionALM": _run_stiefel_retraction_alm,
-    "ALM-EQ-PGD": _run_stiefel_alm_eq_pgd,
+STIEFEL_NESTED_OPTIMIZERS = {
+    "StiefelRetractionPenalty": StiefelRetractionOptimizer,
+    "StiefelRetractionALM": StiefelRetractionALMOptimizer,
+    "ALM-EQ-PGD": StiefelALMEQPGDOptimizer,
 }
 
 
-def _prepare_stiefel_reference_result(problem, params, init_point, output_dir):
+def _active_stiefel_algorithm_config(params, optimizer_params, algorithm):
+    """Record the full route that produced one active Stiefel method result."""
+
+    config = {"optimizer": copy.deepcopy(optimizer_params[algorithm])}
+    if algorithm in STIEFEL_HOM_OPTIMIZER_ALGORITHMS:
+        config["mapping"] = copy.deepcopy(params["mapping_config"][algorithm])
+    return config
+
+
+def _stiefel_run_identity(
+    params,
+    resolved_config,
+    *,
+    problem_fingerprint,
+    include_reference_solver,
+    reference_need_opt,
+):
+    """Return the shared state required for fair incremental Stiefel records."""
+
+    return {
+        "config_schema": _STIEFEL_MAPPING_CONFIG_SCHEMA,
+        "returned_point_policy": "final_unless_return_best_violation_v1",
+        "benchmark": "stiefel_algorithm_comparison",
+        "seed": params["seed"],
+        "problem_config": params["problem_config"],
+        "problem_fingerprint": problem_fingerprint,
+        "initialization": params.get("initialization"),
+        "common_config": resolved_config.common,
+        "outer_common": resolved_config.outer,
+        "inner_solver_common": resolved_config.inner,
+        "runtime": {"device": str(params.get("device")), "dtype": str(params.get("dtype"))},
+        "reference": {
+            "include_reference_solver": include_reference_solver,
+            "need_opt": reference_need_opt,
+            "allow_missing": params.get("allow_missing_reference", False),
+            "solver_config": resolved_config.algorithms.get("StiefelIPOPT", {}),
+        },
+    }
+
+
+def _validate_distinct_stiefel_algorithms(algorithms):
+    if len(algorithms) != len(set(algorithms)):
+        raise ValueError("Stiefel comparison algorithms must be unique.")
+
+
+def _prepare_stiefel_reference_result(
+    problem,
+    params,
+    init_point,
+    output_dir,
+    *,
+    problem_fingerprint,
+):
     cache_reference = bool(params.get("reference_cache", True))
     cache_path = stiefel_reference_cache_path(output_dir, cache_reference)
-    cache_key = stiefel_reference_cache_key(params) if cache_path is not None else None
+    cache_key = stiefel_reference_cache_key(
+        params, problem_fingerprint=problem_fingerprint
+    ) if cache_path is not None else None
     cached_payload, cache_load_time = load_stiefel_reference_cache(cache_path, cache_key)
     if cached_payload is not None:
         cached_result = cached_payload.get("result", {})
@@ -423,7 +491,6 @@ def _reference_solver_row(name, summary):
         full_violation=summary.get("final_full_violation"),
         equality_violation=summary.get("final_equality_violation"),
         inequality_violation=summary.get("final_inequality_violation"),
-        iterations=summary.get("iterations"),
     )
 
 def stiefel_algorithm_comparison(
@@ -433,15 +500,35 @@ def stiefel_algorithm_comparison(
     **params,
 ):
     requested_algorithms = list(algorithms or params["algorithms"])
+    _validate_distinct_stiefel_algorithms(requested_algorithms)
     reference_solver_name = "StiefelIPOPT"
     reference_requested = reference_solver_name in requested_algorithms
     algorithms = [algorithm for algorithm in requested_algorithms if algorithm != reference_solver_name]
-    if bool(params.get("visualize", True)) and bool(params.get("visualize_only", False)):
-        problem, _, _ = build_stiefel_problem(params)
+    include_reference_solver = params.get("include_reference_solver")
+    reference_need_opt = params.get("reference_need_opt")
+    if include_reference_solver is None:
+        include_reference_solver = reference_requested
+    if include_reference_solver is True:
+        reference_need_opt = True
+    if reference_need_opt is None:
+        reference_need_opt = bool(reference_requested or include_reference_solver)
+    params, _ = _with_resolved_stiefel_mapping_config(params, algorithms)
+    resolved_config = _resolve_stiefel_config(params)
+    problem, _, runtime_dtype = build_stiefel_problem(params)
+    problem_fingerprint = stable_fingerprint(problem.instance_identity_payload())
+    run_identity = _stiefel_run_identity(
+        params,
+        resolved_config,
+        problem_fingerprint=problem_fingerprint,
+        include_reference_solver=include_reference_solver,
+        reference_need_opt=reference_need_opt,
+    )
+    if bool(params.get("visualize_only", False)):
         requested_record_algorithms = algorithms or None
         visual_state = load_visualize_only_comparison_artifacts(
             output_dir,
             algorithms=requested_record_algorithms,
+            expected_run_identity=run_identity,
         )
         records = visual_state["records"]
         summaries = visual_state["summaries"]
@@ -456,6 +543,7 @@ def stiefel_algorithm_comparison(
                 previous_algorithms,
                 output_dir,
                 params,
+                resolved_config,
                 reference_objective=reference_objective,
             )
         )
@@ -466,17 +554,9 @@ def stiefel_algorithm_comparison(
             requested_algorithms=requested_algorithms,
             algorithms=previous_algorithms,
         )
-    include_reference_solver = params.get("include_reference_solver")
-    reference_need_opt = params.get("reference_need_opt")
-    if include_reference_solver is None:
-        include_reference_solver = reference_requested
-    if include_reference_solver is True:
-        reference_need_opt = True
-    if reference_need_opt is None:
-        reference_need_opt = bool(reference_requested or include_reference_solver)
-    problem, _, runtime_dtype = build_stiefel_problem(params)
-    hom_map = build_stiefel_hom_map(problem, params, runtime_dtype)
-    optimizer_params = _build_alm_params(params)
+    validate_incremental_comparison_artifacts(output_dir, run_identity=run_identity)
+    optimizer_params = _build_alm_params(params, resolved_config)
+    optimizer_params["mapping_config"] = copy.deepcopy(params["mapping_config"])
     init_point = build_stiefel_initial_point(problem, params, runtime_dtype)
 
     reference_result = None
@@ -501,6 +581,7 @@ def stiefel_algorithm_comparison(
             params,
             init_point,
             output_dir,
+            problem_fingerprint=problem_fingerprint,
         )
         if reference_result.get("solution") is None and not bool(params.get("allow_missing_reference", False)):
             status = reference_result.get("status", "unknown")
@@ -515,7 +596,7 @@ def stiefel_algorithm_comparison(
                 print("Loaded StiefelIPOPT reference from cache")
             else:
                 print("Computed StiefelIPOPT reference")
-        reference_summary = _solver_summary(problem, reference_result)
+        reference_summary = _reference_summary(problem, reference_result)
         reference_objective = reference_summary.get("final_objective")
         reference_solver_time = reference_summary.get("total_wall_time")
         reference_solver_violation = reference_summary.get("final_full_violation")
@@ -526,53 +607,51 @@ def stiefel_algorithm_comparison(
     rows = []
     for algorithm in algorithms:
         if algorithm in STIEFEL_OPTIMIZER_ALGORITHMS:
+            hom_map = None
+            if algorithm in STIEFEL_HOM_OPTIMIZER_ALGORITHMS:
+                hom_map = build_stiefel_hom_map(
+                    problem,
+                    params["mapping_config"][algorithm],
+                    runtime_dtype,
+                )
             record = run_algorithm(
                 algorithm,
                 problem,
                 optimizer_params,
-                hom_map if algorithm in STIEFEL_HOM_OPTIMIZER_ALGORITHMS else None,
+                hom_map,
                 init_point,
             )
-            records[algorithm] = record
-            summaries[algorithm] = summarize_single_problem_run_record(
-                problem,
-                record,
-                reference_objective=reference_objective,
-                include_total_iter_time=True,
-            )
-            continue
-        solver_runner = STIEFEL_SOLVER_RUNNERS.get(algorithm)
-        if solver_runner is not None:
-            record = solver_runner(problem, params, init_point)
-            records[algorithm] = record
-            summaries[algorithm] = _solver_summary(problem, record, reference_objective=reference_objective)
-            continue
-        raise ValueError(f"Unknown Stiefel comparison algorithm: {algorithm}")
+        elif algorithm in STIEFEL_NESTED_OPTIMIZERS:
+            solver_params = _effective_stiefel_solver_params(params, resolved_config, algorithm)
+            optimizer_params[algorithm] = solver_params
+            record = execute_fixed_optimizer(
+                STIEFEL_NESTED_OPTIMIZERS[algorithm](problem, params=solver_params),
+                initial_point=init_point,
+                verbose=bool(solver_params.get("verbose", False)),
+                seed=int(params["seed"]),
+            ).record
+        else:
+            raise ValueError(f"Unknown Stiefel comparison algorithm: {algorithm}")
+        records[algorithm] = record
+        summaries[algorithm] = _summarize_stiefel_iterations(problem, record, reference_objective)
 
     if records:
-        artifacts, iterative_views, records, summaries = save_incremental_comparison_artifacts(
+        artifacts, _, records, summaries = save_incremental_comparison_artifacts(
             output_dir,
             records=records,
             summaries=summaries,
             algorithm_order=algorithms,
-            run_identity={
-                "benchmark": "stiefel_algorithm_comparison",
-                "seed": params["seed"],
-                "problem_config": params["problem_config"],
-                "mapping": params["mapping"],
-                "initialization": params.get("initialization"),
-                "common_config": params["common_config"],
-                "outer_common": _outer_config(params),
-                "inner_solver_common": _inner_config(params),
-                "runtime": {"device": str(params.get("device")), "dtype": str(params.get("dtype"))},
-                "reference": {
-                    "include_reference_solver": include_reference_solver,
-                    "need_opt": reference_need_opt,
-                    "allow_missing": params.get("allow_missing_reference", False),
-                    "solver_config": _algorithm_config(params).get("StiefelIPOPT", {}),
-                },
+            run_identity=run_identity,
+            algorithm_configs={
+                algorithm: _active_stiefel_algorithm_config(
+                    params,
+                    optimizer_params,
+                    algorithm,
+                )
+                for algorithm in records
             },
             manifest_metadata={
+                "config_schema": _STIEFEL_MAPPING_CONFIG_SCHEMA,
                 "problem_family": "stiefel",
                 "scale_label": scale_label(params),
                 "reference_label": "IPOPT",
@@ -580,6 +659,22 @@ def stiefel_algorithm_comparison(
             },
         )
         stored_algorithms = list(records.keys())
+        if output_dir is None:
+            active_mapping_configs = {
+                algorithm: dict(params["mapping_config"][algorithm])
+                for algorithm in stored_algorithms
+                if algorithm in STIEFEL_HOM_OPTIMIZER_ALGORITHMS
+            }
+        else:
+            active_manifest = load_incremental_comparison_manifest(
+                output_dir,
+                expected_run_identity=run_identity,
+            )
+            active_mapping_configs = read_method_mapping_configs(
+                active_manifest,
+                stored_algorithms,
+                mapping_algorithms=STIEFEL_HOM_OPTIMIZER_ALGORITHMS,
+            )
         artifacts.update(
             _plot_stiefel_records(
                 problem,
@@ -587,39 +682,31 @@ def stiefel_algorithm_comparison(
                 stored_algorithms,
                 output_dir,
                 params,
+                resolved_config,
                 reference_objective=reference_objective,
             )
         )
-        iterative_rows = iterative_views["comparison_rows"]
     else:
         artifacts = {}
         stored_algorithms = []
-        iterative_rows = []
+        active_mapping_configs = {}
     reference_cache_path = reference_cache_metadata.get("reference_cache_path")
     if reference_cache_path is not None:
         artifacts["reference_cache"] = artifact_ref(output_dir, reference_cache_path)
     if include_reference_solver and reference_summary is not None and reference_summary.get("final_objective") is not None:
         rows.append(_reference_solver_row(reference_solver_name, reference_summary))
-    for row in iterative_rows:
-        if row["method"] in STIEFEL_OPTIMIZER_ALGORITHMS:
-            rows.append(row)
-    for solver_name in STIEFEL_SOLVER_RUNNERS:
-        if solver_name not in summaries:
-            continue
-        solver_summary = summaries[solver_name]
+    for algorithm in stored_algorithms:
+        summary = summaries[algorithm]
+        if algorithm in STIEFEL_NESTED_OPTIMIZERS and summary.get("iteration_unit") != "outer":
+            # Retained records from earlier runs still contain the outer trace.
+            summary.update(_summarize_stiefel_iterations(problem, records[algorithm], reference_objective))
         rows.append(
-            make_single_instance_solver_row(
-                method=solver_name,
-                objective=solver_summary["final_objective"],
-                violation=solver_summary["final_violation"],
-                runtime_total=solver_summary["total_wall_time"],
-                total_wall_time=solver_summary["total_wall_time"],
-                status=solver_summary.get("status"),
-                full_violation=solver_summary.get("final_full_violation"),
-                equality_violation=solver_summary.get("final_equality_violation"),
-                inequality_violation=solver_summary.get("final_inequality_violation"),
-                first_order_lagrangian_gap=solver_summary.get("final_first_order_lagrangian_gap"),
-                iterations=solver_summary.get("iterations"),
+            make_single_instance_summary_row(
+                route="iterative",
+                method=algorithm,
+                summary=summary,
+                runtime_key="total_iter_time",
+                **{key: summary[key] for key in ("status", "iteration_unit") if key in summary},
             )
         )
     comparison_summary_rows = summarize_comparison_rows_by_method(rows)
@@ -634,6 +721,7 @@ def stiefel_algorithm_comparison(
         algorithms=stored_algorithms,
         requested_algorithms=requested_algorithms,
         problem_config=copy.deepcopy(params["problem_config"]),
+        problem_fingerprint=problem_fingerprint,
         reference_objective=reference_objective,
         reference_solver_time=reference_solver_time,
         reference_solver_violation=reference_solver_violation,
@@ -652,6 +740,7 @@ def stiefel_algorithm_comparison(
         if reference_summary is None
         else reference_summary.get("final_inequality_violation"),
         reference_solution_diagnostics=reference_solution_diagnostics,
+        mapping_configs=active_mapping_configs,
         results=summaries,
         instance_rows=comparison_views["instance_rows"],
         method_summary_rows=comparison_views["method_summary_rows"],

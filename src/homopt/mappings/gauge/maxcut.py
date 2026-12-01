@@ -9,8 +9,25 @@ from .map import GaugeMap
 
 
 class GaugeMapMaxCut(GaugeMap):
-    def __init__(self, convex_set, p_norm=np.inf, x_origin=None, smooth=False):
-        super().__init__(convex_set, p_norm, x_origin, smooth)
+    def __init__(
+        self,
+        convex_set,
+        p_norm=np.inf,
+        x_origin=None,
+        smooth=False,
+        smooth_scope="all",
+        smooth_tie_tol=1e-7,
+        smooth_temperature=1e-4,
+    ):
+        super().__init__(
+            convex_set,
+            p_norm=p_norm,
+            x_origin=x_origin,
+            smooth=smooth,
+            smooth_scope=smooth_scope,
+            smooth_tie_tol=smooth_tie_tol,
+            smooth_temperature=smooth_temperature,
+        )
         self.node = convex_set.node
         self.edge = convex_set.edge
         self.I = torch.eye(len(self.node))
@@ -27,7 +44,10 @@ class GaugeMapMaxCut(GaugeMap):
         eigenvals = torch.linalg.eigvalsh(-S)
         if self.smooth:
             hard_max = torch.max(eigenvals, dim=-1, keepdim=True)[0]
-            active = eigenvals >= hard_max - self.smooth_tie_tol
+            if self.smooth_scope == "active":
+                active = eigenvals >= hard_max - self.smooth_tie_tol
+            else:
+                active = torch.ones_like(eigenvals, dtype=torch.bool)
             shifted = torch.where(
                 active,
                 (eigenvals - hard_max) / self.smooth_temperature,
@@ -52,4 +72,3 @@ class GaugeMapMaxCut(GaugeMap):
         max_eigenval = torch.sum(x * torch.matmul(A, x), dim=1, keepdim=True)
         max_eigenval[error > tol] = 0
         return max_eigenval
-

@@ -3,12 +3,12 @@
 import numpy as np
 import torch
 
-from homopt.problems.base import ParametricProblemBase, ProblemInstance, TensorRuntimeMixin
+from homopt.utils.random import make_numpy_rng, make_torch_generator
+from homopt.problems.base import ParametricProblemBase, TensorRuntimeMixin
+from homopt.utils import resolve_torch_dtype
 
 from .deterministic import QCOpt
 from .generators import create_test_QC_problem
-
-torch.set_default_dtype(torch.float32)
 
 
 class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
@@ -18,6 +18,8 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
     for training the homeomorphic mapping from unit ball to constraint sets.
     """
 
+    name = "nonconvex_qcqp"
+
     def __init__(self, problem_args):
         """
         Initialize the problem generator
@@ -26,6 +28,7 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
             n_qua_cons: number of quadratic constraints
             n_linear_cons: number of linear constraints
         """
+        self.problem_args = dict(problem_args)
         self.nvar = problem_args['n_var']
         self.n_qua = problem_args['n_qua_cons']
         self.n_lin = problem_args['n_linear_cons']
@@ -71,17 +74,7 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
         self.dtype = torch.get_default_dtype()
         # base_problem = QCOpt(base_config)
 
-    def to_dtype(self, dtype):
-        """Persist a preferred floating-point dtype for generated samples."""
-        self.dtype = dtype
-        for attr_name in dir(self):
-            attr = getattr(self, attr_name)
-            if isinstance(attr, torch.Tensor) and attr.is_floating_point():
-                setattr(self, attr_name, attr.to(dtype=dtype))
-        return self
-
-
-    def generate_problem_samples_torch(self, n_samples=1000, seed=None, sample_obj=True, device=None, dtype=None):
+    def _sample_instances_torch(self, n_samples=1000, seed=None, sample_obj=True, device=None, dtype=None):
         """
         Generate diverse QC problem instances for training.
         Only quadratic constraint parameters (Qq, pq, bq) are varied, all other parameters are fixed.
@@ -94,11 +87,9 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
             base_problem: single QCOpt problem instance with fixed parameters
         """
 
-        if seed is not None:
-            torch.manual_seed(seed)
-
         device = self.device if device is None else torch.device(device)
         dtype = self.dtype if dtype is None else dtype
+        generator = make_torch_generator(seed, device=device)
 
         """ Random Constraint Parameter """
         # Generate all x0 at once: (n_samples, nvar)
@@ -107,12 +98,36 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
 
         # Generate all eigenvalues at once: (n_samples, n_qua, rank)
         if self.constraint_convexity:
-            eigenvals = torch.abs(torch.randn(n_samples, self.n_qua, self.rank, device=device, dtype=dtype))
+            eigenvals = torch.abs(
+                torch.randn(
+                    n_samples,
+                    self.n_qua,
+                    self.rank,
+                    device=device,
+                    dtype=dtype,
+                    generator=generator,
+                )
+            )
         else:
-            eigenvals = torch.randn(n_samples, self.n_qua, self.rank, device=device, dtype=dtype)
+            eigenvals = torch.randn(
+                n_samples,
+                self.n_qua,
+                self.rank,
+                device=device,
+                dtype=dtype,
+                generator=generator,
+            )
 
         # Generate all random matrices U_q at once: (n_samples, n_qua, nvar, rank)
-        U_q = torch.randn(n_samples, self.n_qua, self.nvar, self.rank, device=device, dtype=dtype)
+        U_q = torch.randn(
+            n_samples,
+            self.n_qua,
+            self.nvar,
+            self.rank,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
         U_q = U_q / torch.norm(U_q, dim=-2, keepdim=True)
         # Scale U_q by eigenvalues
         U_q_scaled = U_q * eigenvals.unsqueeze(-2)
@@ -120,7 +135,14 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
         Qq = torch.einsum('snir,snjr->snij', U_q_scaled, U_q) / self.nvar
 
         # Generate all pq at once: (n_samples, n_qua, nvar)
-        pq = torch.randn(n_samples, self.n_qua, self.nvar, device=device, dtype=dtype) / self.nvar
+        pq = torch.randn(
+            n_samples,
+            self.n_qua,
+            self.nvar,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        ) / self.nvar
 
         # Generate all bq at once: (n_samples, n_qua)
         bq = (torch.norm(pq, dim=-1, keepdim=True) \
@@ -139,18 +161,45 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
             """ Random Objective Parameter """
             # Generate all eigenvalues at once: (n_samples, rank)
             if self.objective_convexity:
-                obj_eigenvals = torch.abs(torch.randn(n_samples, self.rank, device=device, dtype=dtype))
+                obj_eigenvals = torch.abs(
+                    torch.randn(
+                        n_samples,
+                        self.rank,
+                        device=device,
+                        dtype=dtype,
+                        generator=generator,
+                    )
+                )
             else:
-                obj_eigenvals = torch.randn(n_samples, self.rank, device=device, dtype=dtype)
+                obj_eigenvals = torch.randn(
+                    n_samples,
+                    self.rank,
+                    device=device,
+                    dtype=dtype,
+                    generator=generator,
+                )
 
             # Generate all random matrices U at once: (n_samples, nvar, rank)
-            U = torch.randn(n_samples, self.nvar, self.rank, device=device, dtype=dtype)
+            U = torch.randn(
+                n_samples,
+                self.nvar,
+                self.rank,
+                device=device,
+                dtype=dtype,
+                generator=generator,
+            )
             U = U / torch.norm(U, dim=-2, keepdim=True)
             U_scaled = U * obj_eigenvals.unsqueeze(1)  # broadcast eigenvals
             Q = torch.einsum('sir,sjr->sij', U_scaled, U) / (self.nvar)
 
             # Generate all p at once: (n_samples, nvar)
-            p = torch.randn(n_samples, self.nvar, device=device, dtype=dtype) / self.nvar
+            p = torch.randn(
+                n_samples,
+                self.nvar,
+                device=device,
+                dtype=dtype,
+                generator=generator,
+            ) / self.nvar
 
             # Concatenate Q and p: (n_samples, nvar*nvar + nvar)
             Q_flat = Q.view(n_samples, -1)
@@ -160,6 +209,39 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
             self.input_samples = input_samples
 
         return input_samples, obj_samples
+
+    def sample_instances(self, n_samples, seed=2025, **kwargs):
+        """Sample QCQP instances through the public parametric-family contract."""
+
+        sample_obj = bool(kwargs.pop("sample_obj", True))
+        device = kwargs.pop("device", None)
+        dtype = kwargs.pop("dtype", None)
+        if kwargs:
+            unexpected = ", ".join(sorted(kwargs))
+            raise TypeError(f"Unexpected QCQP sampling keyword(s): {unexpected}.")
+        return self._sample_instances_torch(
+            n_samples=int(n_samples),
+            seed=seed,
+            sample_obj=sample_obj,
+            device=device,
+            dtype=dtype,
+        )
+
+    def conditioning_layout(self, input_params):
+        """Expose QCQP's quadratic-row condition structure to INN encoders."""
+
+        layout = super().conditioning_layout(input_params)
+        expected_shape = (int(self.n_qua), int(self.npara))
+        if tuple(layout["input_shape"]) != expected_shape:
+            raise ValueError(
+                "QCQP conditioning inputs must have one quadratic-constraint row per "
+                f"instance: expected {expected_shape}, got {tuple(layout['input_shape'])}."
+            )
+        return {
+            **layout,
+            "kind": "qcqp_quadratic_rows",
+            "supported_encoders": ("none", "mlp", "pi", "mix"),
+        }
 
 
     def generate_problem_samples(self, n_samples=1000, seed=None, sample_obj=True, device=None, dtype=None):
@@ -175,8 +257,7 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
             base_problem: single QCOpt problem instance with fixed parameters
         """
 
-        if seed is not None:
-            np.random.seed(seed)
+        rng = make_numpy_rng(seed)
 
         device = self.device if device is None else torch.device(device)
         dtype = self.dtype if dtype is None else dtype
@@ -188,12 +269,12 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
 
         # Generate all eigenvalues at once: (n_samples, n_qua, rank)
         if self.constraint_convexity:
-            eigenvals = np.abs(np.random.randn(n_samples, self.n_qua, self.rank))
+            eigenvals = np.abs(rng.randn(n_samples, self.n_qua, self.rank))
         else:
-            eigenvals = np.random.randn(n_samples, self.n_qua, self.rank)
+            eigenvals = rng.randn(n_samples, self.n_qua, self.rank)
 
         # Generate all random matrices U_q at once: (n_samples, n_qua, nvar, rank)
-        U_q = np.random.randn(n_samples, self.n_qua, self.nvar, self.rank)
+        U_q = rng.randn(n_samples, self.n_qua, self.nvar, self.rank)
         U_q = U_q / np.linalg.norm(U_q, axis=-2, keepdims=True)
         # First: U_q @ diag(eigenvals) -> (n_samples, n_qua, nvar, rank)
         # Then: (U_q @ diag(eigenvals)) @ U_q.T -> (n_samples, n_qua, nvar, nvar)
@@ -201,7 +282,7 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
         U_q_scaled = U_q * eigenvals[:, :, np.newaxis, :]
         Qq = np.einsum('snir,snjr->snij', U_q_scaled, U_q) / self.nvar
         # Generate all pq at once: (n_samples, n_qua, nvar)
-        pq = np.random.randn(n_samples, self.n_qua, self.nvar) / self.nvar
+        pq = rng.randn(n_samples, self.n_qua, self.nvar) / self.nvar
 
         # Compute all quad_val at once: (n_samples, n_qua)
         # 0.5 * x0.T @ Qq @ x0 + pq @ x0
@@ -226,19 +307,19 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
             """ Random Objective Parameter """
             # Generate all eigenvalues at once: (n_samples, rank)
             if self.objective_convexity:
-                obj_eigenvals = np.abs(np.random.randn(n_samples, self.rank))
+                obj_eigenvals = np.abs(rng.randn(n_samples, self.rank))
             else:
-                obj_eigenvals = np.random.randn(n_samples, self.rank)
+                obj_eigenvals = rng.randn(n_samples, self.rank)
 
             # Generate all random matrices U at once: (n_samples, nvar, rank)
-            U = np.random.randn(n_samples, self.nvar, self.rank)
+            U = rng.randn(n_samples, self.nvar, self.rank)
             U = U / np.linalg.norm(U, axis=-2, keepdims=True)
             U_scaled = U * obj_eigenvals[:, np.newaxis, :]  # broadcast eigenvals
             Q = np.einsum('sir,sjr->sij', U_scaled, U) / (self.nvar)
             # Q = np.matmul(U * obj_eigenvals[:, np.newaxis, :], np.transpose(U, (0, 2, 1))) / self.nvar
 
             # Generate all p at once: (n_samples, nvar)
-            p = np.random.randn(n_samples, self.nvar) / self.nvar
+            p = rng.randn(n_samples, self.nvar) / self.nvar
 
             # Concatenate Q and p: (n_samples, nvar*nvar + nvar)
             Q_flat = Q.reshape(n_samples, -1)
@@ -251,7 +332,7 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
         return input_samples, obj_samples
 
 
-    def formulate_problem(self, input_param, objective_param=None):
+    def formulate_problem(self, input_param, objective_param=None, *, device=None, dtype=None):
         # qq_size = self.n_qua * self.nvar * self.nvar
         # pq_size = self.n_qua * self.nvar
         # bq_size = self.n_qua
@@ -266,66 +347,65 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
         # pq = pq_flat.reshape(self.n_qua, self.nvar).astype(np.float32)
         # bq = bq_flat.reshape(self.n_qua).astype(np.float32)
 
+        runtime_device = self.device if device is None else torch.device(device)
+        runtime_dtype = resolve_torch_dtype(dtype, default=self.dtype)
+        input_param = torch.as_tensor(input_param, device=runtime_device, dtype=runtime_dtype)
+
         qq_size = self.nvar * self.nvar
         pq_size = self.nvar
         bq_size = 1
         Qq = input_param[:, :qq_size]
         pq = input_param[:, qq_size:qq_size + pq_size]
         bq = input_param[:, qq_size + pq_size:qq_size + pq_size + bq_size]
-        Qq = Qq.reshape(self.n_qua, self.nvar, self.nvar).astype(np.float32)
-        pq = pq.reshape(self.n_qua, self.nvar).astype(np.float32)
-        bq = bq.reshape(self.n_qua).astype(np.float32)
+        Qq = Qq.reshape(self.n_qua, self.nvar, self.nvar)
+        pq = pq.reshape(self.n_qua, self.nvar)
+        bq = bq.reshape(self.n_qua)
 
         if objective_param is not None:
-            objective_param = np.asarray(objective_param, dtype=np.float32).reshape(-1)
+            objective_param = torch.as_tensor(
+                objective_param,
+                device=runtime_device,
+                dtype=runtime_dtype,
+            ).reshape(-1)
             q_size = self.nvar * self.nvar
-            Q = objective_param[:q_size].reshape(self.nvar, self.nvar).astype(np.float32)
-            p = objective_param[q_size:q_size + self.nvar].astype(np.float32)
+            Q = objective_param[:q_size].reshape(self.nvar, self.nvar)
+            p = objective_param[q_size:q_size + self.nvar]
         else:
-            Q = np.array(self.fixed_Q, dtype=np.float32)
-            p = np.array(self.fixed_p, dtype=np.float32)
+            Q = self.fixed_Q
+            p = self.fixed_p
 
-        # Create problem configuration for this instance (ensure consistent dtypes)
         config = {
             'Q': Q,    # Objective matrix
             'p': p,    # Objective vector
-            'A': np.array(self.fixed_A, dtype=np.float32) if self.fixed_A is not None else None,    # Linear constraint matrix
-            'b': np.array(self.fixed_b, dtype=np.float32) if self.fixed_b is not None else None,    # Linear constraint vector
-            'Qq': Qq.astype(np.float32),             # Quadratic constraint matrices
-            'pq': pq.astype(np.float32),             # Quadratic constraint vectors
-            'bq': bq.astype(np.float32),             # Quadratic constraint bounds
-            'L': np.array(self.fixed_L, dtype=np.float32),    # Lower bounds
-            'U': np.array(self.fixed_U, dtype=np.float32),     # Upper bounds
-            'R': np.array(self.fixed_R, dtype=np.float32)     # R-ball constraint radius
-
+            'A': self.fixed_A,
+            'b': self.fixed_b,
+            'Qq': Qq,
+            'pq': pq,
+            'bq': bq,
+            'L': self.fixed_L,
+            'U': self.fixed_U,
+            'R': self.fixed_R,
         }
-        # Create QCOpt problem instance
-        problem = QCOpt(config)
-        return problem
+        return QCOpt(config, device=runtime_device, dtype=runtime_dtype)
 
-    def build_instance(self, input_data, objective_data=None):
+    def _build_bound_instance(self, input_data, objective_data=None, *, instance_id=None):
         device = input_data.device if torch.is_tensor(input_data) else self.device
-        if torch.is_tensor(input_data):
-            input_param = input_data.detach().cpu().numpy().astype(np.float32)
-        else:
-            input_param = np.asarray(input_data, dtype=np.float32)
-        if objective_data is None:
-            objective_param = None
-        elif torch.is_tensor(objective_data):
-            objective_param = objective_data.detach().cpu().numpy().astype(np.float32)
-        else:
-            objective_param = np.asarray(objective_data, dtype=np.float32)
-        problem = self.formulate_problem(input_param, objective_param=objective_param)
-        if hasattr(problem, "to_device"):
-            problem = problem.to_device(device)
-        if hasattr(problem, "to_dtype"):
-            problem = problem.to_dtype(self.dtype)
+        input_param = input_data.detach() if torch.is_tensor(input_data) else input_data
+        objective_param = objective_data.detach() if torch.is_tensor(objective_data) else objective_data
+        problem = self.formulate_problem(
+            input_param,
+            objective_param=objective_param,
+            device=device,
+            dtype=self.dtype,
+        )
+        # QCOpt is the fixed x-space realization of this sampled family member.
+        # Keep provenance on the bound object without making ordinary QCOpt
+        # construction implicitly parametric.
+        problem.is_parametric = False
+        problem.is_bound_instance = True
+        problem.source_family = str(self.name)
+        problem.instance_id = None if instance_id is None else int(instance_id)
         return problem
-
-    def bind_instance(self, instance):
-        if isinstance(instance, ProblemInstance):
-            return self.build_instance(instance.input_data, objective_data=instance.objective_data)
-        return self.build_instance(instance)
 
     def scale(self, input_params, u):
         """Scale normalized coordinates from ``[-1, 1]`` to the decision bounds."""
@@ -476,8 +556,12 @@ class NonConvexQCProblem(TensorRuntimeMixin, ParametricProblemBase):
         return torch.clamp(residual, min=0.0) if clip else residual
 
     def violations(self, input_params, y):
-        """Compute violations"""
-        return self.ineq_resid(input_params, y).max(dim=1)[0].view(-1, 1)
+        """Return one canonical nonnegative inequality violation per instance."""
+
+        residual = self.constraint_residual_xy(input_params, y, clip=True)
+        if residual.shape[1] == 0:
+            return residual.new_zeros((residual.shape[0], 1))
+        return residual.max(dim=1, keepdim=True).values
 
     def check_feasibility(self, input_params, y):
         """Check feasibility of points"""

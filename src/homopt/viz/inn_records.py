@@ -36,8 +36,8 @@ def _batched_history_for_instance(value, n_samples, instance_idx):
 
 
 def _inn_record_for_instance(record, n_samples, instance_idx):
-    x_traj = record.get("x_trajectory", [])
-    z_traj = record.get("z_trajectory", [])
+    x_traj = record.get("x_traj", [])
+    z_traj = record.get("z_traj", [])
     if hasattr(x_traj, "detach"):
         x_traj = x_traj.detach().cpu()
     if hasattr(z_traj, "detach"):
@@ -60,9 +60,9 @@ def _inn_record_for_instance(record, n_samples, instance_idx):
         x_array = x_array[:, 0, :]
     if z_array.ndim == 3 and z_array.shape[1] == 1:
         z_array = z_array[:, 0, :]
-    obj = _batched_history_for_instance(record.get("obj_trajectory", []), n_samples, instance_idx)
-    cons = _batched_history_for_instance(record.get("cons_trajectory", []), n_samples, instance_idx)
-    iter_time = _as_numpy_1d(record.get("per_iter_time", record.get("iter_time", [])))
+    obj = _batched_history_for_instance(record.get("obj_traj", []), n_samples, instance_idx)
+    cons = _batched_history_for_instance(record.get("cons_traj", []), n_samples, instance_idx)
+    iter_time = _as_numpy_1d(record.get("iter_time", []))
     return {
         "x_traj": x_array,
         "z_traj": z_array,
@@ -74,9 +74,9 @@ def _inn_record_for_instance(record, n_samples, instance_idx):
 
 
 def _method_trace(record):
-    obj = _as_numpy_1d(record.get("obj_traj", record.get("obj_trajectory", [])))
-    cons = _as_numpy_1d(record.get("cons_traj", record.get("cons_trajectory", [])))
-    iter_time = _as_numpy_1d(record.get("iter_time", record.get("per_iter_time", record.get("outer_iter_time", []))))
+    obj = _as_numpy_1d(record.get("obj_traj", []))
+    cons = _as_numpy_1d(record.get("cons_traj", []))
+    iter_time = _as_numpy_1d(record.get("iter_time", record.get("outer_iter_time", [])))
     n_values = max(obj.size, cons.size)
     if n_values == 0:
         return None
@@ -136,7 +136,7 @@ def _add_objective_gap_metrics(traces, *, reference_objective=None):
 
 
 def _outer_per_iter_time_stats(record):
-    for key in ("outer_iter_time", "per_iter_time", "iter_time"):
+    for key in ("outer_iter_time", "iter_time"):
         values = _as_numpy_1d(record.get(key, []))
         values = values[np.isfinite(values)]
         if values.size:

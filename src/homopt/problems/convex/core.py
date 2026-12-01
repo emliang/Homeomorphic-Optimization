@@ -2,8 +2,6 @@
 
 import torch
 
-torch.set_default_dtype(torch.float32)
-
 
 def _square(value):
     return value * value

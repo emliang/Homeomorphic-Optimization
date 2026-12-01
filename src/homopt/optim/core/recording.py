@@ -20,14 +20,42 @@ class IterationRecorder:
         self._best_decision = None
         self._best_iteration = None
 
-    def record_state(self, objective, violation, decision=None, **extra_tracks):
+    def record_state(
+        self,
+        objective,
+        violation,
+        decision=None,
+        *,
+        selection_objective=None,
+        selection_violation=None,
+        **extra_tracks,
+    ):
+        """Record one trajectory state and, optionally, a separate best-point score.
+
+        ``objective`` and ``violation`` describe the optimizer trajectory.  An
+        ALM may deliberately use a smooth surrogate in that trajectory while
+        an explicitly requested historical point must be selected by the
+        canonical constraint.  The optional selection values make those two
+        roles explicit without changing the trajectory used for step control.
+        """
+
         current_iteration = len(self.violation_traj)
         self.objective_traj.append(objective.detach())
         self.violation_traj.append(violation.detach())
-        violation_scalar = violation.detach().reshape(-1).max()
-        if self._best_violation is None or violation_scalar < self._best_violation:
+        selection_objective = objective if selection_objective is None else selection_objective
+        selection_violation = violation if selection_violation is None else selection_violation
+        violation_scalar = selection_violation.detach().reshape(-1).max()
+        objective_scalar = selection_objective.detach().reshape(-1).mean()
+        is_better = self._best_violation is None or violation_scalar < self._best_violation
+        if (
+            not is_better
+            and violation_scalar <= self._best_violation + 1e-12
+            and objective_scalar < self._best_objective
+        ):
+            is_better = True
+        if is_better:
             self._best_violation = violation_scalar.detach().clone()
-            self._best_objective = objective.detach().reshape(-1).mean().clone()
+            self._best_objective = objective_scalar.detach().clone()
             self._best_decision = None if decision is None else decision.detach().clone()
             self._best_iteration = current_iteration
         if self.track_decisions and decision is not None:

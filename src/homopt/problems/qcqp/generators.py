@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from homopt.utils.random import make_numpy_rng
+
 from .spectral import _spectral_quadratic_matrix
 
 
@@ -26,56 +28,55 @@ def create_test_QC_problem(para):
     constraint_convexity = bool(para.get('constraint_convexity', False))
 
 
-    if para['seed'] is not None:
-        np.random.seed(para['seed'])
+    rng = make_numpy_rng(para.get("seed"))
 
     """Objective parameters"""
     if para['obj'] == 'quad':
         if objective_convexity:
-            eigenvals = np.abs(np.random.randn(num_var)) + 0.1
+            eigenvals = np.abs(rng.randn(num_var)) + 0.1
         else:
-            eigenvals = np.random.uniform(-1, 1, num_var)
-        Q = _spectral_quadratic_matrix(eigenvals, scale=num_var)
+            eigenvals = rng.uniform(-1, 1, num_var)
+        Q = _spectral_quadratic_matrix(eigenvals, scale=num_var, rng=rng)
     else:
         Q = np.zeros((num_var, num_var))
 
-    p = np.random.randn(num_var) / num_var
-    x0 = np.random.randn(num_var) * 0.1  # Smaller initial point for stability
+    p = rng.randn(num_var) / num_var
+    x0 = rng.randn(num_var) * 0.1  # Smaller initial point for stability
     # Ensure initial point is within bounds
     x0 = np.clip(x0, para['x_lower'] + 0.1, para['x_upper'] - 0.1)
 
     """Linear constraint parameters"""
     if num_linear_cons > 0:
-        A = np.random.randn(num_linear_cons, num_var)
-        b = A @ x0 + np.abs(np.random.randn(num_linear_cons)) * 0.1  # Ensure feasibility
+        A = rng.randn(num_linear_cons, num_var)
+        b = A @ x0 + np.abs(rng.randn(num_linear_cons)) * 0.1  # Ensure feasibility
     else:
         A = b = None
 
     """Non-convex quadratic constraint parameters"""
     if num_qua_cons > 0:
         Qq = np.zeros((num_qua_cons, num_var, num_var))
-        pq = np.random.randn(num_qua_cons, num_var) / num_var
+        pq = rng.randn(num_qua_cons, num_var) / num_var
         bq = np.zeros(num_qua_cons)
 
         # Determine which constraints are non-convex
         num_nonconvex = 0 if constraint_convexity else int(num_qua_cons * nonconvex_ratio)
-        nonconvex_indices = np.random.choice(num_qua_cons, num_nonconvex, replace=False)
+        nonconvex_indices = rng.choice(num_qua_cons, num_nonconvex, replace=False)
 
         for i in range(num_qua_cons):
             if i in nonconvex_indices:
                 # Create non-convex quadratic constraint (indefinite matrix)
-                eigenvals_q = np.random.uniform(-1, 1, num_var)
+                eigenvals_q = rng.uniform(-1, 1, num_var)
             else:
                 # Create convex quadratic constraint (positive semidefinite)
-                eigenvals_q = np.abs(np.random.randn(num_var)) + 0.1  # Ensure positive
+                eigenvals_q = np.abs(rng.randn(num_var)) + 0.1  # Ensure positive
 
-            Qq[i] = _spectral_quadratic_matrix(eigenvals_q, scale=num_var)
+            Qq[i] = _spectral_quadratic_matrix(eigenvals_q, scale=num_var, rng=rng)
 
             # Set bq to ensure initial feasibility with some margin
             quad_val = 0.5 * np.einsum("i,ij,j->", x0, Qq[i], x0, optimize=True) + float(np.dot(pq[i], x0))
             if not np.isfinite(quad_val):
                 raise FloatingPointError("Generated QCQP quadratic offset contains a non-finite value.")
-            bq[i] = quad_val + np.abs(np.random.randn()) * 0.1
+            bq[i] = quad_val + np.abs(rng.randn()) * 0.1
     else:
         Qq = pq = bq = None
 

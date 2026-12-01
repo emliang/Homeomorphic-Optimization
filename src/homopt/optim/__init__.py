@@ -7,7 +7,7 @@ from importlib import import_module
 
 _SYMBOL_TO_TARGET = {
     "AdamOptimizer": ("homopt.optim.core", "AdamOptimizer"),
-    "BaseOptimizer": ("homopt.optim.base", "BaseOptimizer"),
+    "FixedOptimizerBase": ("homopt.optim.base", "FixedOptimizerBase"),
     "FrankWolfeOptimizer": ("homopt.optim.first_order", "FrankWolfeOptimizer"),
     "GDOptimizer": ("homopt.optim.core", "GDOptimizer"),
     "EqualityConstrainedALMOptimizer": ("homopt.optim.alm", "EqualityConstrainedALMOptimizer"),
@@ -15,14 +15,17 @@ _SYMBOL_TO_TARGET = {
     "HomPGDOptimizer": ("homopt.optim.first_order", "HomPGDOptimizer"),
     "INNPGDOptimizer": ("homopt.optim.inn", "INNPGDOptimizer"),
     "LagrangianOptimizer": ("homopt.optim.alm", "LagrangianOptimizer"),
+    "LinearizedALMOptimizer": ("homopt.optim.alm", "LinearizedALMOptimizer"),
     "NormalizedGDOptimizer": ("homopt.optim.core", "NormalizedGDOptimizer"),
+    "ParametricOptimizerBase": ("homopt.optim.base", "ParametricOptimizerBase"),
     "PGDOptimizer": ("homopt.optim.first_order", "PGDOptimizer"),
     "RadialDualOptimizer": ("homopt.optim.first_order", "RadialDualOptimizer"),
     "StiefelALMEQPGDOptimizer": ("homopt.optim.manifolds", "StiefelALMEQPGDOptimizer"),
     "StiefelRetractionALMOptimizer": ("homopt.optim.manifolds", "StiefelRetractionALMOptimizer"),
     "StiefelRetractionOptimizer": ("homopt.optim.manifolds", "StiefelRetractionOptimizer"),
-    "pgd_transformed_space": ("homopt.optim.inn", "pgd_transformed_space"),
     "run_algorithm": ("homopt.optim.dispatch", "run_algorithm"),
+    "execute_fixed_optimizer": ("homopt.optim.core", "execute_fixed_optimizer"),
+    "execute_parametric_optimizer": ("homopt.optim.core", "execute_parametric_optimizer"),
 }
 
 
@@ -37,7 +40,7 @@ def __getattr__(name):
 
 __all__ = [
     "AdamOptimizer",
-    "BaseOptimizer",
+    "FixedOptimizerBase",
     "FrankWolfeOptimizer",
     "GDOptimizer",
     "EqualityConstrainedALMOptimizer",
@@ -45,12 +48,15 @@ __all__ = [
     "HomPGDOptimizer",
     "INNPGDOptimizer",
     "LagrangianOptimizer",
+    "LinearizedALMOptimizer",
     "NormalizedGDOptimizer",
+    "ParametricOptimizerBase",
     "PGDOptimizer",
     "RadialDualOptimizer",
     "StiefelALMEQPGDOptimizer",
     "StiefelRetractionALMOptimizer",
     "StiefelRetractionOptimizer",
-    "pgd_transformed_space",
     "run_algorithm",
+    "execute_fixed_optimizer",
+    "execute_parametric_optimizer",
 ]

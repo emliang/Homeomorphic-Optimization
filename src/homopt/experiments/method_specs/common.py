@@ -7,6 +7,7 @@ import copy
 from homopt.optim.defaults import build_first_order_subproblem_defaults
 
 from homopt.experiments.common.config import merged, reject_iteration_budget_keys
+from homopt.problems.jcc.surrogates import normalize_jcc_lagrangian_surrogate_config
 
 
 def penalty_family_shared_defaults(
@@ -142,21 +143,12 @@ def base_common_params(seed, max_iterations, max_running_time, learning_rate, st
         "opt": "gd",
         "learning_rate": learning_rate,
         "stepsize_rule": stepsize_rule,
-        "hom_p_norm": 2,
-        "hom_map_explicit_gradient_rule": "polynomial",
-        "hom_map_smooth_tie_tol": 1e-7,
-        "hom_map_smooth_temperature": 1e-4,
         "momentum": 0.0,
         "initial_point_mode": "gauge_center",
         "acceleration_method": "none",
         "acceleration_space": "z",
-        "smooth": False,
         "lr_decay": lr_decay,
-        "outer_lr_decay": lr_decay,
-        "inner_lr_decay": lr_decay,
         "min_lr": min_lr,
-        "inner_min_lr": min_lr,
-        "outer_stepsize_rule": stepsize_rule,
     }
 
 
@@ -171,55 +163,67 @@ def build_first_order_method_params(
     linearization_subproblem=None,
     include_fw=True,
     include_rd=True,
-    hom_p_norm=2,
     hom_map_gradient="explicit",
     hom_momentum=None,
+    algorithms=None,
 ):
-    pgd_projection_subproblem = build_first_order_subproblem_params(
-        common,
-        outer_iterations=projection_outer_iterations,
-        inner_iterations=projection_inner_iterations,
-        config=projection_subproblem,
-    )
-    effective_linearization_outer_iterations = (
-        linearization_outer_iterations
-        if linearization_outer_iterations is not None
-        else projection_outer_iterations
-    )
-    effective_linearization_inner_iterations = (
-        linearization_inner_iterations
-        if linearization_inner_iterations is not None
-        else projection_inner_iterations
-    )
-    fw_linearization_subproblem = build_first_order_subproblem_params(
-        common,
-        outer_iterations=effective_linearization_outer_iterations,
-        inner_iterations=effective_linearization_inner_iterations,
-        config=linearization_subproblem,
-    )
+    """Build only the requested first-order method configurations.
+
+    ``algorithms=None`` retains the family-factory behavior used by existing
+    callers.  Convex comparisons pass their selected algorithm list so an
+    ALM-only experiment does not construct unused projection/oracle configs.
+    """
+
+    selected = None if algorithms is None else frozenset(algorithms)
+
+    def wants(name):
+        return selected is None or name in selected
+
     x_space_common = {**common, "acceleration_space": "x"}
-    params = {
-        "PGD": {
+    params = {}
+    if wants("PGD"):
+        pgd_projection_subproblem = build_first_order_subproblem_params(
+            common,
+            outer_iterations=projection_outer_iterations,
+            inner_iterations=projection_inner_iterations,
+            config=projection_subproblem,
+        )
+        params["PGD"] = {
             **x_space_common,
             "opt_type": "PGD",
             "projection_outer_iterations": projection_outer_iterations,
             "projection_inner_iterations": projection_inner_iterations,
             "projection_subproblem": pgd_projection_subproblem,
-        },
-        "Hom-PGD": {
+        }
+    if wants("Hom-PGD"):
+        params["Hom-PGD"] = {
             **common,
             "opt_type": "Hom-PGD",
-            "hom_p_norm": hom_p_norm,
             "hom_map_gradient": hom_map_gradient,
             "use_proximal": False,
             "proximal_update_iterations": 1,
             "proximal_coef": 0.0,
             "proximal_space": "z",
-        },
-    }
-    if hom_momentum is not None:
+        }
+    if wants("Hom-PGD") and hom_momentum is not None:
         params["Hom-PGD"]["momentum"] = hom_momentum
-    if include_fw:
+    if include_fw and wants("FW"):
+        effective_linearization_outer_iterations = (
+            linearization_outer_iterations
+            if linearization_outer_iterations is not None
+            else projection_outer_iterations
+        )
+        effective_linearization_inner_iterations = (
+            linearization_inner_iterations
+            if linearization_inner_iterations is not None
+            else projection_inner_iterations
+        )
+        fw_linearization_subproblem = build_first_order_subproblem_params(
+            common,
+            outer_iterations=effective_linearization_outer_iterations,
+            inner_iterations=effective_linearization_inner_iterations,
+            config=linearization_subproblem,
+        )
         params["FW"] = {
             **x_space_common,
             "opt_type": "FW",
@@ -227,7 +231,7 @@ def build_first_order_method_params(
             "linearization_inner_iterations": effective_linearization_inner_iterations,
             "linearization_subproblem": fw_linearization_subproblem,
         }
-    if include_rd:
+    if include_rd and wants("RD"):
         params["RD"] = {
             **x_space_common,
             "opt_type": "RD",
@@ -260,9 +264,9 @@ def build_convex_penalty_method_kwargs(
         "outer_iterations": outer_iterations,
         "inner_iterations": inner_iterations,
         "proximal_space": proximal_space,
-        "outer_stepsize_rule": common["outer_stepsize_rule"],
+        "outer_stepsize_rule": common.get("outer_stepsize_rule", "adaptive"),
         "min_lr": common["min_lr"],
-        "inner_min_lr": common["inner_min_lr"],
+        "inner_min_lr": common.get("inner_min_lr", 1e-6),
         "inner_stepsize_rule": "constant",
         "inner_solver": "gd",
         "inner_proximal_update_iterations": 1,
@@ -332,10 +336,10 @@ def build_penalty_method_params(
                     "acceleration_space",
                 ),
             ),
-            "outer_lr_decay": common["outer_lr_decay"],
-            "inner_lr_decay": common["inner_lr_decay"],
+            "outer_lr_decay": common.get("outer_lr_decay", 0.999),
+            "inner_lr_decay": common.get("inner_lr_decay", 0.999),
             "min_lr": common["min_lr"],
-            "inner_min_lr": common["inner_min_lr"],
+            "inner_min_lr": common.get("inner_min_lr", 1e-6),
             "use_lagrangian": use_lagrangian,
             "use_penalty": use_penalty,
             "use_proximal": use_proximal,
@@ -371,6 +375,57 @@ def build_penalty_method_params(
     )
     params["opt_type"] = "ALM"
     return params
+
+
+def build_linearized_alm_method_params(
+    common,
+    *,
+    outer_iterations,
+    dual_learning_rate=1e-1,
+    penalty_coef=10.0,
+    penalty_growth=1.1,
+    max_penalty=1e2,
+    max_dual=1e2,
+):
+    """Build the project-specific one-prox-step ALM configuration.
+
+    ``Linearized-ALM`` deliberately shares the existing x-space augmented
+    Lagrangian and dual/penalty controls.  Unlike :func:`build_penalty_method_params`,
+    it has no inner solver: every outer iteration takes exactly one problem-owned
+    proximal primal step.
+    """
+
+    penalty_controls = penalty_family_shared_defaults(
+        dual_learning_rate=dual_learning_rate,
+        penalty_coef=penalty_coef,
+        penalty_growth=penalty_growth,
+        max_penalty=max_penalty,
+        max_dual=max_dual,
+        use_lagrangian=True,
+        use_penalty=True,
+        use_proximal=False,
+    )
+    # ``proximal_coef`` belongs to the existing outer quadratic regularizer;
+    # it is unrelated to this method's required problem-owned proximal map.
+    penalty_controls.pop("proximal_coef")
+    return {
+        **filter_params(
+            common,
+            (
+                "learning_rate",
+                "max_running_time",
+                "outer_lr_decay",
+                "min_lr",
+                "convergence_threshold",
+                "outer_stepsize_rule",
+                "verbose_interval",
+            ),
+        ),
+        "outer_iterations": int(outer_iterations),
+        **penalty_controls,
+        "return_best_violation": False,
+        "opt_type": "Linearized-ALM",
+    }
 
 
 def build_eq_alm_method_params(
@@ -421,7 +476,10 @@ def build_eq_alm_method_params(
     }
 
 
-def build_eq_cvxpy_baseline_params(common, *, outer_iterations):
+def build_eq_cvxpy_baseline_params(common, *, outer_iterations, algorithms=None):
+    """Build selected exact-subproblem equality baselines, or the full family."""
+
+    selected = None if algorithms is None else frozenset(algorithms)
     return {
         name: build_eq_alm_method_params(
             common,
@@ -430,6 +488,7 @@ def build_eq_cvxpy_baseline_params(common, *, outer_iterations):
             **penalty_family_shared_defaults(**flags),
         )
         for name, flags in EQ_CVXPY_BASELINE_SPECS.items()
+        if selected is None or name in selected
     }
 
 
@@ -498,6 +557,48 @@ def build_hom_penalty_method_params(
     return params
 
 
+_ITERATIVE_ALM_VARIANTS = (
+    ("Penalty", "x", {"use_lagrangian": False, "use_penalty": True, "use_proximal": False}),
+    ("Prox-Penalty", "x", {"use_lagrangian": False, "use_penalty": True, "use_proximal": True}),
+    ("ALM", "x", {}),
+    ("Prox-ALM", "x", {"use_proximal": True}),
+    ("Hom-ALM", "hom", {}),
+    ("Prox-Hom-ALM", "hom", {"use_proximal": True}),
+)
+
+
+def build_iterative_alm_family_params(
+    common,
+    *,
+    x_space_kwargs,
+    hom_space_kwargs,
+    shared_overrides=None,
+    algorithms=None,
+):
+    """Materialize selected iterative ALM variants from explicit family defaults.
+
+    Benchmarks own the numerical and geometric defaults in ``*_space_kwargs``;
+    this table owns only the algorithmic flags that distinguish the variants.
+    ``algorithms=None`` retains the full-family behavior for existing callers.
+    """
+
+    x_defaults = dict(x_space_kwargs)
+    hom_defaults = dict(hom_space_kwargs)
+    shared = copy.deepcopy(dict(shared_overrides or {}))
+    selected = None if algorithms is None else frozenset(algorithms)
+    params = {}
+    for name, space, flags in _ITERATIVE_ALM_VARIANTS:
+        if selected is not None and name not in selected:
+            continue
+        method_kwargs = {**(x_defaults if space == "x" else hom_defaults), **flags}
+        if space == "x":
+            method_params = build_penalty_method_params(common, **method_kwargs)
+        else:
+            method_params = build_hom_penalty_method_params(common, **method_kwargs)
+        params[name] = {**method_params, **copy.deepcopy(shared)}
+    return params
+
+
 def normalize_jcc_lagrangian_config(
     *,
     max_iterations=None,
@@ -506,11 +607,11 @@ def normalize_jcc_lagrangian_config(
     if lagrangian_baseline_config is None:
         raise ValueError("JCC lagrangian_baseline_config is required when Lagrangian baselines are enabled.")
     reject_iteration_budget_keys(lagrangian_baseline_config, context="JCC lagrangian_baseline_config")
-    invalid = sorted({"outer_lr_decay", "outer_stepsize_rule", "outer_learning_rate"}.intersection(lagrangian_baseline_config))
+    invalid = sorted({"outer_learning_rate", "lr_decay", "stepsize_rule"}.intersection(lagrangian_baseline_config))
     if invalid:
         raise ValueError(
             f"Unsupported JCC lagrangian_baseline_config keys: {invalid}. "
-            "Use learning_rate, lr_decay, and stepsize_rule."
+            "Use learning_rate, outer_lr_decay, and outer_stepsize_rule."
         )
     required = {
         "learning_rate",
@@ -518,10 +619,10 @@ def normalize_jcc_lagrangian_config(
         "inner_iterations",
         "max_running_time",
         "convergence_threshold",
-        "stepsize_rule",
+        "outer_stepsize_rule",
         "inner_stepsize_rule",
         "inner_solver",
-        "lr_decay",
+        "outer_lr_decay",
         "inner_lr_decay",
         "min_lr",
         "inner_min_lr",
@@ -538,12 +639,36 @@ def normalize_jcc_lagrangian_config(
         "verbose",
         "verbose_interval",
     }
+    optional = {
+        "lagrangian_surrogate",
+        "smooth_surrogate_temperature",
+        "smooth_surrogate_abs_smoothing",
+        "inner_stopping_rule",
+        "inner_iterations_min",
+        "inner_iterations_max",
+        "inner_tol_factor",
+        "inner_tol_min",
+        "inner_restart",
+        "inner_proximal_update_iterations",
+        "inner_proximal_coef",
+        "inner_proximal_space",
+        "acceleration_method",
+        "acceleration_space",
+        "check_first_order_lagrangian_gap",
+        "first_order_lagrangian_gap_threshold",
+        "return_best_violation",
+        "track_decisions",
+    }
+    unknown = sorted(set(lagrangian_baseline_config) - required - optional)
+    if unknown:
+        raise ValueError(f"Unsupported JCC lagrangian_baseline_config keys: {unknown}")
     missing = sorted(required - set(lagrangian_baseline_config))
     if missing:
         raise ValueError(f"Missing JCC lagrangian_baseline_config keys: {missing}")
     public_config = copy.deepcopy(lagrangian_baseline_config)
-    public_config["outer_lr_decay"] = public_config["lr_decay"]
-    public_config["outer_stepsize_rule"] = public_config["stepsize_rule"]
+    surrogate_params = normalize_jcc_lagrangian_surrogate_config(public_config)
+    for key in surrogate_params:
+        public_config.pop(key, None)
     shared_controls = penalty_family_shared_defaults()
     lag_args = normalize_penalty_method_config(
         penalty_method_args={
@@ -553,6 +678,7 @@ def normalize_jcc_lagrangian_config(
     )
     if max_iterations is not None:
         lag_args["outer_iterations"] = int(max_iterations)
+    lag_args.update(surrogate_params)
     return lag_args
 
 
@@ -565,6 +691,8 @@ __all__ = [
     "build_first_order_method_params",
     "build_first_order_subproblem_params",
     "build_hom_penalty_method_params",
+    "build_iterative_alm_family_params",
+    "build_linearized_alm_method_params",
     "build_penalty_method_params",
     "default_penalty_method_config",
     "normalize_jcc_lagrangian_config",

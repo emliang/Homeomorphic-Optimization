@@ -2,68 +2,61 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
+import hashlib
 from pathlib import Path
 
 import numpy as np
-import torch
+
+from homopt.utils.identity import canonicalize_identity, stable_fingerprint
+from homopt.utils.io import atomic_save_numpy, atomic_write_text
 
 
-TRAINING_IDENTITY_VERSION = 1
+TRAINING_IDENTITY_VERSION = 3
 
 
-def _identity_json_value(value):
-    """Return a deterministic representation for a model-training payload."""
+class _TrainingIdentityMismatch(ValueError):
+    """Signal a valid bundle belonging to a different experiment revision."""
 
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        if np.isnan(value):
-            return {"__float__": "nan"}
-        if np.isposinf(value):
-            return {"__float__": "inf"}
-        if np.isneginf(value):
-            return {"__float__": "-inf"}
-        return value
-    if isinstance(value, np.generic):
-        return _identity_json_value(value.item())
-    if isinstance(value, Path):
-        return {"__path__": str(value)}
-    if isinstance(value, (torch.dtype, torch.device)):
-        return {"__torch_type__": str(value)}
-    if isinstance(value, np.ndarray):
-        array = np.ascontiguousarray(value)
-        return {
-            "__ndarray__": {
-                "dtype": str(array.dtype),
-                "shape": list(array.shape),
-                "sha256": hashlib.sha256(array.tobytes()).hexdigest(),
-            }
-        }
-    if torch.is_tensor(value):
-        tensor = value.detach().cpu().contiguous()
-        return {
-            "__tensor__": {
-                "dtype": str(tensor.dtype),
-                "shape": list(tensor.shape),
-                "sha256": hashlib.sha256(tensor.numpy().tobytes()).hexdigest(),
-            }
-        }
-    if isinstance(value, dict):
-        return {
-            str(key): _identity_json_value(item)
-            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
-        }
-    if isinstance(value, (list, tuple, range)):
-        return [_identity_json_value(item) for item in value]
-    if isinstance(value, (set, frozenset)):
-        items = [_identity_json_value(item) for item in value]
-        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")))
-    raise TypeError(
-        "Training identities must contain deterministic configuration values; "
-        f"got unsupported value of type {type(value).__name__}."
+
+def _training_data_identity(data, args):
+    """Describe the provenance-bearing training pool used by mapping learners."""
+
+    args = dict(args or {})
+    model_config = dict(
+        args.get("model_config")
+        or args.get("ipnn_model_config")
+        or args.get("predictor_model_config")
+        or {}
     )
+    family_identity = getattr(data, "family_identity", None)
+    if family_identity is None:
+        serialized_family_identity = None
+    elif hasattr(family_identity, "to_dict"):
+        serialized_family_identity = family_identity.to_dict()
+    else:
+        raise TypeError(
+            f"{type(data).__name__}.family_identity must expose to_dict() for training-cache provenance."
+        )
+    explicit_provenance = args.get("training_data_provenance")
+    if explicit_provenance is not None:
+        # Per-instance membership hashes belong in the NumPy training record,
+        # where split audits consume them.  The JSON checkpoint identity needs
+        # only the exact whole-corpus fingerprint and family identity.
+        identity_keys = ("family", "family_identity", "n_instances", "input_fingerprint")
+        explicit_provenance = {
+            key: explicit_provenance[key]
+            for key in identity_keys
+            if key in explicit_provenance
+        }
+    return {
+        "policy": "fixed_instance_batch_v1",
+        "conditioning_contract": "family_conditioning_layout_v1",
+        "family_identity": serialized_family_identity,
+        "n_instances": model_config.get("n_samples"),
+        "training_seed": model_config.get("training_seed", model_config.get("seed")),
+        "instance_batch": explicit_provenance,
+    }
 
 
 def build_training_identity(*, data, args, model_filename, record_filename):
@@ -73,22 +66,16 @@ def build_training_identity(*, data, args, model_filename, record_filename):
         "args": dict(args or {}),
         "model_filename": str(model_filename),
         "record_filename": str(record_filename),
+        "training_data": _training_data_identity(data, args),
         "runtime": {
             "device": str(data.device),
             "dtype": str(data.dtype),
         },
     }
-    canonical_payload = _identity_json_value(payload)
-    encoded = json.dumps(
-        canonical_payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
+    canonical_payload = canonicalize_identity(payload)
     return {
         "version": TRAINING_IDENTITY_VERSION,
-        "fingerprint": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+        "fingerprint": stable_fingerprint(payload),
         "payload": canonical_payload,
     }
 
@@ -101,11 +88,18 @@ def training_identity_path(save_dir, model_filename):
 def save_training_identity(path, identity):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(identity, indent=2, sort_keys=True), encoding="utf-8")
-    return path
+    return atomic_write_text(path, json.dumps(identity, indent=2, sort_keys=True), encoding="utf-8")
 
 
-def _require_matching_training_identity(path, identity, checkpoint_path):
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _require_matching_training_identity(path, identity, checkpoint_path, record_path):
     path = Path(path)
     if not path.exists():
         raise ValueError(
@@ -125,17 +119,31 @@ def _require_matching_training_identity(path, identity, checkpoint_path):
             "Set retrain=True to regenerate a verified checkpoint."
         )
     if stored.get("fingerprint") != identity["fingerprint"]:
-        raise ValueError(
+        raise _TrainingIdentityMismatch(
             f"Training checkpoint identity mismatch for {checkpoint_path}. "
-            "The checkpoint was trained for a different configuration; set retrain=True."
+            "The checkpoint was trained for a different configuration."
+        )
+    artifacts = stored.get("artifacts")
+    if not isinstance(artifacts, dict):
+        raise ValueError(
+            f"Training identity for {checkpoint_path} lacks checkpoint hashes. "
+            "Set retrain=True to regenerate an atomic verified bundle."
+        )
+    actual_hashes = {
+        "model_sha256": _file_sha256(checkpoint_path),
+        "record_sha256": _file_sha256(record_path),
+    }
+    if artifacts != actual_hashes:
+        raise ValueError(
+            f"Training checkpoint bundle is incomplete or inconsistent at {checkpoint_path}. "
+            "Set retrain=True to regenerate model, record, and identity together."
         )
 
 
 def save_training_record(path, training_record):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.save(path, training_record, allow_pickle=True)
-    return path
+    return atomic_save_numpy(path, training_record, allow_pickle=True)
 
 
 def build_training_payload(
@@ -157,6 +165,8 @@ def build_training_payload(
         payload["pre_training"] = int(train_args["pre_training"])
     if "resultsSaveFreq" in train_args:
         payload["resultsSaveFreq"] = int(train_args["resultsSaveFreq"])
+    if "training_seed" in train_args:
+        payload["training_seed"] = int(train_args["training_seed"])
     if ensure_results_save_freq and "resultsSaveFreq" not in payload:
         payload["resultsSaveFreq"] = int(train_args["total_iteration"]) + 1
     return {
@@ -188,25 +198,59 @@ def load_or_train_mapping(
     )
     identity_path = training_identity_path(save_dir, model_filename)
 
+    identity_mismatch = False
     if (not retrain) and model_checkpoint_path.exists():
         if not record_path.exists():
             raise FileNotFoundError(
                 f"Missing training record for checkpoint {model_checkpoint_path}: expected {record_path}."
             )
-        _require_matching_training_identity(identity_path, identity, model_checkpoint_path)
-        model = load_fn(model_checkpoint_path, map_location=data.device)
-        model = model.to(device=data.device, dtype=data.dtype)
-        training_record = np.load(record_path, allow_pickle=True).item()
-        return model, training_record, model_checkpoint_path, record_path
+        try:
+            _require_matching_training_identity(
+                identity_path,
+                identity,
+                model_checkpoint_path,
+                record_path,
+            )
+        except _TrainingIdentityMismatch:
+            # A same-directory experiment edit is an active revision. Replace
+            # the old verified bundle atomically instead of forcing the user
+            # to rename the result directory or toggle a compatibility flag.
+            identity_mismatch = True
+        else:
+            model = load_fn(model_checkpoint_path, map_location=data.device)
+            model = model.to(device=data.device, dtype=data.dtype)
+            training_record = np.load(record_path, allow_pickle=True).item()
+            training_record = {**training_record, "checkpoint_cache_hit": True}
+            return model, training_record, model_checkpoint_path, record_path
 
     model, training_record = train_fn(data, args, save_dir)
+    if retrain:
+        creation_reason = "forced_refresh"
+    elif identity_mismatch:
+        creation_reason = "active_revision_identity_change"
+    else:
+        creation_reason = "new_checkpoint"
+    training_record = {
+        **training_record,
+        "checkpoint_cache_hit": False,
+        "checkpoint_creation_reason": creation_reason,
+    }
     model_checkpoint_path = save_fn(model, save_dir, filename=model_filename)
     record_path = save_training_record(save_dir / record_filename, training_record)
-    save_training_identity(identity_path, identity)
+    stored_identity = {
+        **identity,
+        "artifacts": {
+            "model_sha256": _file_sha256(model_checkpoint_path),
+            "record_sha256": _file_sha256(record_path),
+        },
+    }
+    save_training_identity(identity_path, stored_identity)
     return model, training_record, model_checkpoint_path, record_path
 
 
 def training_time_from_record(training_record):
+    if "training_total_time_sec" in training_record:
+        return float(training_record["training_total_time_sec"])
     return float(np.sum(np.asarray(training_record.get("training_time_list", []), dtype=float)))
 
 

@@ -7,6 +7,8 @@ import numbers
 import numpy as np
 import torch
 
+from homopt.utils.random import make_torch_generator
+
 
 def _project_to_ball(z, p_norm):
     """Return a point in the unit p-norm ball by radial rescaling.
@@ -46,8 +48,10 @@ def _problem_tensor_kwargs(problem, *, device=None):
     }
 
 
-def _randn_problem_row(problem, dim, *, device=None):
-    return torch.randn(1, dim, **_problem_tensor_kwargs(problem, device=device))
+def _randn_problem_row(problem, dim, *, device=None, seed=None):
+    tensor_kwargs = _problem_tensor_kwargs(problem, device=device)
+    generator = make_torch_generator(seed, device=tensor_kwargs["device"] or "cpu")
+    return torch.randn(1, dim, generator=generator, **tensor_kwargs)
 
 
 def _as_problem_row(problem, value, *, device=None):

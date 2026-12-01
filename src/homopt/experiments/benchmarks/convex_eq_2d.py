@@ -8,7 +8,7 @@ from homopt.records.artifacts import load_incremental_comparison_artifacts
 from homopt.experiments.common.runtime import resolve_runtime
 from homopt.experiments.benchmarks.convex import convex_algorithm_comparison
 from homopt.experiments.common.convex_reference import (
-    build_convex_hom_map,
+    build_convex_hom_map_from_config,
     build_convex_problem,
     build_convex_problem_config,
 )
@@ -93,58 +93,74 @@ def _build_problem(params):
     )
 
 
-def _build_hom_map(params, problem, payload):
-    x_origin = payload.get("reference_origin")
-    if x_origin is None:
-        return None
+def _method_mapping_from_manifest(manifest, algorithm):
+    if not isinstance(manifest, dict):
+        return {}
+    entry = dict((manifest.get("algorithm_configs") or {}).get(algorithm) or {})
+    effective_config = dict(entry.get("effective_config") or {})
+    mapping = effective_config.get("mapping")
+    return dict(mapping) if isinstance(mapping, dict) else {}
+
+
+def _build_hom_map(problem, *, x_origin, mapping_config, device=None, dtype=None):
     runtime_device, runtime_dtype = resolve_runtime(
-        params.get("device"),
-        params.get("dtype"),
+        device,
+        dtype,
         default_device="cpu",
     )
-    common_params = params["common_config"]
-    return build_convex_hom_map(
+    return build_convex_hom_map_from_config(
         problem,
         runtime_device=runtime_device,
         runtime_dtype=runtime_dtype,
         x_origin=np.asarray(x_origin, dtype=float),
-        smooth=common_params["smooth"],
-        hom_p_norm=common_params["hom_p_norm"],
-        hom_map_explicit_gradient_rule=common_params["hom_map_explicit_gradient_rule"],
-        hom_map_smooth_tie_tol=common_params["hom_map_smooth_tie_tol"],
-        hom_map_smooth_temperature=common_params["hom_map_smooth_temperature"],
+        mapping_config=mapping_config,
     )
 
 
-def _load_records(output_dir):
-    records, _, _, _ = load_incremental_comparison_artifacts(
+def _load_comparison_state(output_dir):
+    records, _, _, manifest = load_incremental_comparison_artifacts(
         output_dir,
         algorithms=CONVEX_EQ_2D_ALGORITHMS,
     )
-    return records
+    return records, manifest
 
 
 def convex_eq_2d_benchmark(output_dir=None, **params):
+    if output_dir is None:
+        raise ValueError("convex_eq_2d_benchmark requires output_dir to load its active records.")
     benchmark_params = dict(params)
     show_constraint_notation = bool(benchmark_params.pop("show_constraint_notation"))
     payload = convex_algorithm_comparison(output_dir=output_dir, **benchmark_params)
     problem = _build_problem(params)
-    hom_map = _build_hom_map(params, problem, payload)
-    records = _load_records(output_dir)
+    records, manifest = _load_comparison_state(output_dir)
+    visualization_payload = dict(payload["metrics"])
+    reference_origin = visualization_payload.get("reference_origin")
+    if reference_origin is None:
+        raise RuntimeError("ConvexEq 2D visualization requires the recorded reference origin.")
+    mapping_config = _method_mapping_from_manifest(manifest, "Hom-ALM")
+    if not mapping_config:
+        raise RuntimeError("Active Hom-ALM record is missing method-owned mapping provenance.")
+    hom_map = _build_hom_map(
+        problem,
+        x_origin=reference_origin,
+        mapping_config=mapping_config,
+        device=params.get("device"),
+        dtype=params.get("dtype"),
+    )
     viz_artifacts = save_convex_2d_visualizations(
         problem=problem,
         records=records,
         algorithms=CONVEX_EQ_2D_ALGORITHMS,
         output_dir=output_dir,
         hom_map=hom_map,
-        payload=payload,
+        payload=visualization_payload,
         prefix="hal_2d",
         include_individual=True,
         show_constraint_notation=show_constraint_notation,
         violation_y_min=float(params["common_config"]["convergence_threshold"]),
     )
     payload["artifacts"] = {**payload.get("artifacts", {}), **viz_artifacts}
-    payload["visualization_artifacts"] = sorted(viz_artifacts)
+    payload.setdefault("metrics", {})["visualization_artifacts"] = sorted(viz_artifacts)
     return payload
 
 

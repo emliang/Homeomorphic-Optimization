@@ -192,6 +192,8 @@ class ConvexSolver:
             "solver_attempts": [],
             "solver_fallback_used": False,
         }
+        if solver_options is not None and "solver" in solver_options:
+            raise ValueError("Use solver_name to select the CVXPY backend.")
         cp_mod = _require_cvxpy()
         if solve_type in ["opt", "initialized_opt"]:
             decision, constraints = self._create_base_problem(equality=True)
@@ -260,7 +262,12 @@ class ConvexSolver:
             time_limit_sec=time_limit_sec,
             preferred_solver=solver_name,
         )
-        return decision.value
+        solution = decision.value
+        if solution is not None and not np.isfinite(np.asarray(solution, dtype=float)).all():
+            raise FloatingPointError(
+                f"CVXPY returned a non-finite primal decision for solve_type={solve_type!r}."
+            )
+        return solution
 
     def _constraint_violation(self, x):
         if x is None:
@@ -309,7 +316,9 @@ class ConvexSolver:
         verbose=False,
     ):
         start = perf_counter()
-        hard_equalities = bool(equality) and solve_type != "eq_alm"
+        hard_equalities = solve_type in {"opt", "initialized_opt", "proj", "linear"} or (
+            bool(equality) and solve_type != "eq_alm"
+        )
         try:
             solution = self.solve(
                 solve_type=solve_type,
@@ -329,9 +338,10 @@ class ConvexSolver:
             runtime_total = perf_counter() - start
             violation = self._constraint_violation(solution)
             solver_metadata = dict(self.last_solve_metadata or {})
+            status = solver_metadata.get("cvxpy_status") or ("failed" if solution is None else "unknown")
             return _normalized_exact_solver_result(
                 solution=solution,
-                status="optimal" if solution is not None else "failed",
+                status=status,
                 objective=self._objective_value(solution) if solve_type in ["opt", "initialized_opt", "eq_alm"] else None,
                 runtime_total=runtime_total,
                 violation=violation,

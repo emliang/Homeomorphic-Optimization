@@ -5,7 +5,12 @@ from __future__ import annotations
 import numpy as np
 
 from homopt.records.artifacts import artifact_mapping, artifact_ref, artifact_root, build_benchmark_payload, save_json, save_numpy, save_table_artifacts
-from homopt.experiments.common.comparison import build_comparison_views, make_comparison_row, summarize_comparison_rows_by_method
+from homopt.records.comparison import (
+    build_comparison_views,
+    build_multi_instance_comparison_views,
+    make_comparison_row,
+    summarize_comparison_rows_by_method,
+)
 from homopt.experiments.common.runtime import resolve_runtime
 from homopt.problems import JCCDCOPFProblem, JCCIMProblem, JCCLinearProblem, bind_problem_instance, bind_singleton_problem_instance
 from homopt.solvers import JCCLinearCVaRSolver, JCCLinearRobustScenarioSolver, JCCLinearSolver, solve_exact_result
@@ -84,7 +89,7 @@ def jcc_problem_benchmark(
 
     set_global_seed(seed)
     runtime_device, runtime_dtype = resolve_runtime(device, dtype, default_device="cpu")
-    problem = JCCDCOPFProblem(
+    problem_family = JCCDCOPFProblem(
         num_bus=num_bus,
         config={
             "n_scenarios": n_scenarios,
@@ -92,8 +97,8 @@ def jcc_problem_benchmark(
             "seed": seed,
         },
     ).to_device(runtime_device)
-    problem = cast_tensors_to_dtype(problem, runtime_dtype)
-    problem = bind_singleton_problem_instance(problem, seed=seed)
+    problem_family = cast_tensors_to_dtype(problem_family, runtime_dtype)
+    problem = bind_singleton_problem_instance(problem_family, seed=seed)
     midpoint = ((problem.P_min + problem.P_max) / 2).view(1, -1)
     objective = float(problem.objective_x(midpoint).item())
     chance_violation = float(problem.constraint_x(midpoint).item())
@@ -197,7 +202,11 @@ def jcc_linear_solver_benchmark(
             )
 
     summary_rows = summarize_comparison_rows_by_method(rows)
-    comparison_views = build_comparison_views(rows, summary_rows=summary_rows)
+    comparison_views = (
+        build_multi_instance_comparison_views(rows, summary_rows=summary_rows)
+        if n_samples > 1
+        else build_comparison_views(rows, summary_rows=summary_rows)
+    )
     solver_summary = {
         row["method"]: {
             "objective_mean": row["objective_mean"],

@@ -20,6 +20,9 @@ class ConvexParametricProblemBase(TensorRuntimeMixin, ParametricProblemBase):
 
     name = "convex_parametric"
     has_eq = True
+    instance_sampling_policy = "feasible_decision_pushforward_v1"
+    feasible_sampling_inner_fraction = 0.25
+    feasible_constraint_margin = 0.1
 
     def __init__(
         self,
@@ -51,6 +54,12 @@ class ConvexParametricProblemBase(TensorRuntimeMixin, ParametricProblemBase):
         self.U = _as_bound_tensor(y_upper, self.nvar, device=self.device, dtype=self.dtype)
         if torch.any(self.U <= self.L):
             raise ValueError("All upper decision bounds must be greater than lower bounds.")
+        self.feasible_sampling_center = 0.5 * (self.L + self.U)
+        self.feasible_sampling_radius = (
+            float(self.feasible_sampling_inner_fraction) * (self.U - self.L)
+        )
+        self.feasible_sampling_lower = self.feasible_sampling_center - self.feasible_sampling_radius
+        self.feasible_sampling_upper = self.feasible_sampling_center + self.feasible_sampling_radius
 
         self.input_lower = float(input_lower)
         self.input_upper = float(input_upper)
@@ -65,23 +74,111 @@ class ConvexParametricProblemBase(TensorRuntimeMixin, ParametricProblemBase):
         self.A_other_inv = torch.linalg.inv(self.A_other) if self.n_eq else self.A.new_empty((0, 0))
         self.n_constraints = self.n_eq + 2 * self.nvar
 
-    def to_dtype(self, dtype):
-        dtype = torch.empty((), dtype=dtype).dtype
-        for attr_name in dir(self):
-            attr = getattr(self, attr_name)
-            if isinstance(attr, torch.Tensor) and attr.is_floating_point():
-                setattr(self, attr_name, attr.to(dtype=dtype))
-        self.dtype = dtype
-        return self
+    def _sample_candidate_feasible_decisions(self, n_samples, generator):
+        """Sample decisions from the family-owned inner feasible region.
+
+        Subclasses construct every non-box constraint so that this inner box is
+        feasible.  SDP overrides this kernel because positive semidefiniteness
+        requires a spectral, rather than coordinate-wise, construction.
+        """
+
+        n_samples = int(n_samples)
+        values = torch.rand(
+            n_samples,
+            self.nvar,
+            generator=generator,
+            device=self.device,
+            dtype=self.dtype,
+        )
+        return values * (self.feasible_sampling_upper - self.feasible_sampling_lower) + self.feasible_sampling_lower
+
+    def sample_feasible_input_witnesses(self, n_samples, seed=2025):
+        """Return sampled equality right-hand sides and aligned feasible decisions.
+
+        The parametric input is never sampled independently.  A decision is
+        sampled from a family-owned region known to satisfy the fixed box and
+        inequality/conic constraints, and the equality right-hand side is then
+        defined as ``b = A y``.  Rejection only enforces the public input range;
+        it does not guess feasibility after sampling ``b``.
+        """
+
+        n_samples = int(n_samples)
+        if n_samples <= 0:
+            raise ValueError("n_samples must be positive.")
+        generator = _make_generator(int(seed), self.device)
+        accepted_inputs = []
+        accepted_decisions = []
+        accepted_count = 0
+        for _ in range(128):
+            remaining = n_samples - accepted_count
+            if remaining <= 0:
+                break
+            candidate_count = max(64, 2 * remaining)
+            decisions = self._sample_candidate_feasible_decisions(candidate_count, generator)
+            if self.xdim == 0:
+                inputs = decisions.new_empty((candidate_count, 0))
+                accepted = torch.ones(candidate_count, dtype=torch.bool, device=self.device)
+            else:
+                inputs = decisions @ self.A.T
+                accepted = torch.logical_and(
+                    inputs >= self.input_lower,
+                    inputs <= self.input_upper,
+                ).all(dim=1)
+            if bool(torch.any(accepted)):
+                accepted_inputs.append(inputs[accepted])
+                accepted_decisions.append(decisions[accepted])
+                accepted_count += int(accepted.sum().item())
+        if accepted_count < n_samples:
+            raise ValueError(
+                "Could not sample enough feasible convex-parametric instances inside "
+                f"input range [{self.input_lower}, {self.input_upper}]. The family "
+                "samples a feasible decision first and sets b = A y; widen the input "
+                "range or decision bounds instead of accepting infeasible instances."
+            )
+        inputs = torch.cat(accepted_inputs, dim=0)[:n_samples]
+        decisions = torch.cat(accepted_decisions, dim=0)[:n_samples]
+        return inputs, decisions
 
     def sample_instances(self, n_samples, seed=2025, **kwargs):
         del kwargs
-        generator = _make_generator(int(seed), self.device)
-        n_samples = int(n_samples)
-        if self.xdim == 0:
-            return torch.empty(n_samples, 0, device=self.device, dtype=self.dtype)
-        values = torch.rand(n_samples, self.xdim, generator=generator, device=self.device, dtype=self.dtype)
-        return values * (self.input_upper - self.input_lower) + self.input_lower
+        inputs, _ = self.sample_feasible_input_witnesses(n_samples, seed=seed)
+        return inputs
+
+    def instance_batch_metadata(self, *, n_instances, seed):
+        del n_instances, seed
+        return {
+            "sampling_policy": self.instance_sampling_policy,
+            "feasible_by_construction": True,
+        }
+
+    def instance_identity_payload(self):
+        """Identify the realized equality-completion family, not a base allowlist."""
+
+        payload = super().instance_identity_payload()
+        payload.update(
+            {
+                "n_eq": self.n_eq,
+                "input_dimension": self.xdim,
+                "partial_dimension": self.partial_dim,
+                "input_lower": self.input_lower,
+                "input_upper": self.input_upper,
+                "decision_lower": self.L,
+                "decision_upper": self.U,
+                "equality_matrix": self.A,
+                "partial_variable_indices": self.partial_vars_idx,
+                "completed_variable_indices": self.other_vars,
+                "instance_sampling": {
+                    "policy": self.instance_sampling_policy,
+                    "inner_fraction": float(self.feasible_sampling_inner_fraction),
+                    "constraint_margin": float(self.feasible_constraint_margin),
+                    "decision_lower": self.feasible_sampling_lower,
+                    "decision_upper": self.feasible_sampling_upper,
+                    "input_lower": self.input_lower,
+                    "input_upper": self.input_upper,
+                },
+            }
+        )
+        return payload
 
     def scale(self, input_params, u):
         """Map normalized free variables from ``[-1, 1]`` into decision bounds."""
@@ -142,17 +239,6 @@ class ConvexParametricProblemBase(TensorRuntimeMixin, ParametricProblemBase):
     @abstractmethod
     def objective_xy(self, input_params, y, objective_batch=None):
         """Return objective values for a batch of inputs and decisions."""
-
-    def _as_batch_tensor(self, value):
-        if not torch.is_tensor(value):
-            value = torch.as_tensor(value, device=self.device, dtype=self.dtype)
-        else:
-            value = value.to(device=self.device)
-            if value.is_floating_point():
-                value = value.to(dtype=self.dtype)
-        if value.ndim == 1:
-            value = value.unsqueeze(0)
-        return value
 
     def _bounds_for_width(self, width):
         width = int(width)

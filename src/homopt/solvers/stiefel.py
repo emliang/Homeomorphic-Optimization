@@ -7,6 +7,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from homopt.problems.stiefel import make_stiefel_initial_point
 from homopt.solvers.cvxpy import _require_cvxpy, _solve_cvxpy_problem
 
 
@@ -14,25 +15,6 @@ def _torch_to_numpy(tensor):
     if tensor is None:
         return None
     return tensor.detach().cpu().numpy()
-
-
-def _stiefel_initial_point(problem, x_init=None, seed=2025):
-    if x_init is None:
-        if seed is not None:
-            torch.manual_seed(int(seed))
-        raw = torch.randn(
-            1,
-            problem.nvar,
-            device=problem.device,
-            dtype=problem.A_obj.dtype,
-        )
-    else:
-        raw = torch.as_tensor(
-            x_init,
-            device=problem.device,
-            dtype=problem.A_obj.dtype,
-        ).view(1, -1)
-    return problem.retract(raw)
 
 
 class _CvxpyConvexSideProjector:
@@ -119,7 +101,7 @@ class StiefelPyomoIPOPTSolver:
         self.problem = problem
 
     def _initial_point(self, x_init=None, seed=2025):
-        return _stiefel_initial_point(self.problem, x_init=x_init, seed=seed)
+        return make_stiefel_initial_point(self.problem, x_init=x_init, seed=seed)
 
     def _build_model(self, x_init=None, seed=2025):
         try:

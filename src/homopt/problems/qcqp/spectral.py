@@ -3,12 +3,12 @@
 import numpy as np
 
 
-def _spectral_quadratic_matrix(eigenvals, *, scale):
+def _spectral_quadratic_matrix(eigenvals, *, scale, rng):
     """Build a symmetric quadratic matrix without forming an explicit diagonal matmul."""
 
     eigenvals = np.asarray(eigenvals, dtype=float)
     nvar = int(eigenvals.shape[0])
-    U, _ = np.linalg.qr(np.random.randn(nvar, nvar))
+    U, _ = np.linalg.qr(rng.randn(nvar, nvar))
     matrix = np.einsum("ir,r,jr->ij", U, eigenvals, U, optimize=True) / float(scale)
     matrix = 0.5 * (matrix + matrix.T)
     if not np.isfinite(matrix).all():

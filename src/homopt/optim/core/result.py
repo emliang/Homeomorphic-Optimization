@@ -21,16 +21,6 @@ class OptimizerRunResult:
     last_trans_time: float = 0.0
     latent_trajectory: Any | None = None
     extra_metrics: dict[str, Any] | None = None
-    include_transform_time: bool = False
-
-    def __iter__(self):
-        yield self.final_decision
-        yield self.decision_trajectory
-        yield self.objective_trajectory
-        yield self.violation_trajectory
-        yield self.per_iter_time
-        if self.include_transform_time:
-            yield self.last_trans_time
 
 
 @dataclass
@@ -43,14 +33,7 @@ class ParametricOptimizerRunResult:
     objective_trajectory: Any
     violation_trajectory: Any
     per_iter_time: Any
-
-    def __iter__(self):
-        yield self.final_decision
-        yield self.decision_trajectory
-        yield self.latent_trajectory
-        yield self.objective_trajectory
-        yield self.violation_trajectory
-        yield self.per_iter_time
+    extra_metrics: dict[str, Any] | None = None
 
 
 def _pack_run_result(
@@ -66,17 +49,23 @@ def _pack_run_result(
 ):
     result = {
         'x_traj': decision_trajectory,
-        'obj_traj': objective_trajectory.detach().cpu().numpy(),
-        'cons_traj': violation_trajectory.detach().cpu().numpy(),
+        'obj_traj': _as_numpy(objective_trajectory),
+        'cons_traj': _as_numpy(violation_trajectory),
         'iter_time': per_iter_time,
         'last_trans_time': last_trans_time,
-        'x_solved': final_decision.detach().cpu().numpy(),
+        'x_solved': _as_numpy(final_decision),
     }
     if latent_trajectory is not None:
         result['z_traj'] = latent_trajectory
     if extra_metrics:
         result.update(extra_metrics)
     return result
+
+
+def _as_numpy(value):
+    if torch.is_tensor(value):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
 
 
 def _pack_optimizer_run_result(run_result, *, extra_metrics=None):
@@ -101,20 +90,33 @@ def _normalize_optimizer_result(raw_result, *, optimizer, extra_metrics=None):
     """Normalize optimizer outputs into the benchmark record dictionary."""
 
     del optimizer
-    if isinstance(raw_result, dict):
-        if extra_metrics:
-            raw_result = dict(raw_result)
-            raw_result.update(extra_metrics)
-        return raw_result
     if not isinstance(raw_result, OptimizerRunResult):
-        raise TypeError("Optimizer.optimize must return OptimizerRunResult or a benchmark record dict.")
+        raise TypeError("FixedOptimizer.optimize must return OptimizerRunResult.")
     return _pack_optimizer_run_result(raw_result, extra_metrics=extra_metrics)
 
 
-def _sequence_as_metric(value):
-    if torch.is_tensor(value):
-        return value.detach().cpu().numpy()
-    return list(value)
+def _normalize_parametric_optimizer_result(raw_result, *, optimizer, extra_metrics=None):
+    """Normalize a typed parametric result into the shared record vocabulary."""
+
+    del optimizer
+    if not isinstance(raw_result, ParametricOptimizerRunResult):
+        raise TypeError(
+            "ParametricOptimizer.optimize must return ParametricOptimizerRunResult."
+        )
+    metrics = {}
+    if raw_result.extra_metrics:
+        metrics.update(raw_result.extra_metrics)
+    if extra_metrics:
+        metrics.update(extra_metrics)
+    return _pack_run_result(
+        raw_result.final_decision,
+        raw_result.decision_trajectory,
+        raw_result.objective_trajectory,
+        raw_result.violation_trajectory,
+        raw_result.per_iter_time,
+        latent_trajectory=raw_result.latent_trajectory,
+        extra_metrics=metrics,
+    )
 
 
 def _last_sequence_scalar(value):
@@ -128,58 +130,37 @@ def _last_sequence_scalar(value):
     return float(array[-1])
 
 
-def _store_first_order_lagrangian_gap_metrics(owner, payload):
-    trajectory = payload.get("first_order_lagrangian_gap")
-    owner.last_first_order_lagrangian_gap_traj = trajectory
-    owner.last_final_first_order_lagrangian_gap = _last_sequence_scalar(trajectory)
+_PAYLOAD_TRAJECTORY_METRICS = {
+    "outer_iter_time": "outer_iter_time",
+    "inner_iter_time": "inner_iter_time",
+    "inner_step_counts": "inner_step_counts",
+    "solver_iter_time": "solver_iter_time",
+    "first_order_lagrangian_gap": "first_order_lagrangian_gap_traj",
+    "eq_violation": "eq_violation_traj",
+    "ineq_violation": "ineq_violation_traj",
+    "full_violation": "full_violation_traj",
+}
 
 
-def _store_constraint_violation_split_metrics(owner, payload):
-    owner.last_eq_violation_traj = payload.get("eq_violation")
-    owner.last_ineq_violation_traj = payload.get("ineq_violation")
-    owner.last_full_violation_traj = payload.get("full_violation")
+def payload_trajectory_metrics(payload):
+    """Convert named loop telemetry into explicit run-result metrics."""
 
-
-_EQ_CVXPY_ALGORITHMS = ('Penalty-EQ', 'Prox-Penalty-EQ', 'ALM-EQ', 'Prox-ALM-EQ')
-_OPTIMIZER_SEQUENCE_METRICS = (
-    ("last_outer_iter_time", "outer_iter_time"),
-    ("last_inner_iter_time", "inner_iter_time"),
-    ("last_solver_iter_time", "solver_iter_time"),
-    ("last_first_order_lagrangian_gap_traj", "first_order_lagrangian_gap_traj"),
-    ("last_eq_violation_traj", "eq_violation_traj"),
-    ("last_ineq_violation_traj", "ineq_violation_traj"),
-    ("last_full_violation_traj", "full_violation_traj"),
-)
-_OPTIMIZER_SCALAR_METRICS = (
-    ("last_initial_transform_time", "initial_transform_time"),
-    ("last_final_transform_time", "final_transform_time"),
-    ("last_final_first_order_lagrangian_gap", "final_first_order_lagrangian_gap"),
-)
-_OPTIMIZER_ROUTE_ATTRS = (
-    "lagrangian_gradient",
-    "hom_map_gradient",
-)
-
-
-def _collect_optimizer_timing_metrics(optimizer):
     metrics = {}
-    for attr_name, metric_name in _OPTIMIZER_SEQUENCE_METRICS:
-        value = getattr(optimizer, attr_name, None)
+    for payload_key, record_key in _PAYLOAD_TRAJECTORY_METRICS.items():
+        value = payload.get(payload_key)
         if value is not None:
-            metrics[metric_name] = _sequence_as_metric(value)
-    for attr_name, metric_name in _OPTIMIZER_SCALAR_METRICS:
-        value = getattr(optimizer, attr_name, None)
-        if value is not None:
-            metrics[metric_name] = float(value)
-    for attr_name in _OPTIMIZER_ROUTE_ATTRS:
-        value = getattr(optimizer, attr_name, None)
-        if value is not None:
-            metrics[attr_name] = value
+            metrics[record_key] = _as_numpy(value)
+    gap = metrics.get("first_order_lagrangian_gap_traj")
+    if gap is not None:
+        final_gap = _last_sequence_scalar(gap)
+        if final_gap is not None:
+            metrics["final_first_order_lagrangian_gap"] = final_gap
     return metrics
 
 
 __all__ = [
     "OptimizerRunResult",
     "ParametricOptimizerRunResult",
+    "payload_trajectory_metrics",
     *[name for name in globals() if name.startswith("_") and not name.startswith("__")],
 ]

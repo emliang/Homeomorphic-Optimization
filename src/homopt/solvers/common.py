@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import inspect
 from time import perf_counter
 
 import numpy as np
 
-_SOLVER_SIGNATURE_CACHE = {}
+from homopt.utils.signatures import callable_signature_or_none
 
 
 def _as_numpy_or_none(value):
@@ -38,66 +39,58 @@ def _normalized_exact_solver_result(
 
 
 def _solver_signature_or_none(fn):
-    owner = getattr(fn, "__self__", None)
-    cache_key = (type(owner) if owner is not None else None, getattr(fn, "__func__", fn))
-    if cache_key in _SOLVER_SIGNATURE_CACHE:
-        return _SOLVER_SIGNATURE_CACHE[cache_key]
-    try:
-        signature = inspect.signature(fn)
-    except (TypeError, ValueError):
-        signature = None
-    _SOLVER_SIGNATURE_CACHE[cache_key] = signature
-    return signature
+    return callable_signature_or_none(fn)
 
 
-def _filter_solver_kwargs(fn, kwargs):
+def _validate_solver_kwargs(fn, kwargs):
+    """Return explicit solver keywords after verifying the target accepts them.
+
+    Exact-solver settings control the reference problem used in an experiment.
+    They must therefore never be silently filtered: an unsupported tolerance,
+    time limit, or warm start means the recorded configuration did not run.
+    """
+
     signature = _solver_signature_or_none(fn)
     if signature is None:
+        # Some extension callables do not expose a Python signature.  Forward
+        # the explicit configuration unchanged so their native call error is
+        # visible rather than discarding any setting here.
         return dict(kwargs)
     parameters = signature.parameters
     if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
         return dict(kwargs)
-    return {
-        key: value
-        for key, value in kwargs.items()
-        if key in parameters
-    }
-
-
-def _solver_accepts_keyword(fn, keyword):
-    signature = _solver_signature_or_none(fn)
-    if signature is None:
-        return True
-    parameters = signature.parameters
-    return keyword in parameters or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD
-        for param in parameters.values()
-    )
+    unsupported = sorted(set(kwargs) - set(parameters))
+    if unsupported:
+        target_name = getattr(fn, "__qualname__", type(fn).__name__)
+        supported = sorted(
+            name
+            for name, parameter in parameters.items()
+            if parameter.kind
+            in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
+        )
+        raise TypeError(
+            f"{target_name} does not accept explicit solve_config key(s): {unsupported}. "
+            f"Supported keyword(s): {supported}."
+        )
+    return dict(kwargs)
 
 
 def normalize_exact_solver_call_kwargs(exact_solver, *, solve_config=None, **kwargs):
-    normalized = dict(solve_config or {})
+    if solve_config is None:
+        normalized = {}
+    elif isinstance(solve_config, Mapping):
+        normalized = dict(solve_config)
+    else:
+        raise TypeError("solve_config must be a mapping when provided.")
+    duplicate_keys = sorted(set(normalized).intersection(kwargs))
+    if duplicate_keys:
+        raise TypeError(
+            "Exact-solver settings must have one source of truth; duplicate key(s) "
+            f"appear in solve_config and direct kwargs: {duplicate_keys}."
+        )
     normalized.update(kwargs)
     target = exact_solver.solve_result if hasattr(exact_solver, "solve_result") else exact_solver.solve
-    if (
-        "solver" not in normalized
-        and "solver_name" in normalized
-        and not _solver_accepts_keyword(target, "solver_name")
-        and _solver_accepts_keyword(target, "solver")
-    ):
-        normalized["solver"] = normalized.pop("solver_name")
-    elif "solver_name" in normalized and not _solver_accepts_keyword(target, "solver_name"):
-        raise TypeError(f"{type(exact_solver).__name__} does not accept explicit solver_name.")
-    if (
-        "options" not in normalized
-        and "solver_options" in normalized
-        and not _solver_accepts_keyword(target, "solver_options")
-        and _solver_accepts_keyword(target, "options")
-    ):
-        normalized["options"] = normalized.pop("solver_options")
-    elif "solver_options" in normalized and not _solver_accepts_keyword(target, "solver_options"):
-        raise TypeError(f"{type(exact_solver).__name__} does not accept explicit solver_options.")
-    return _filter_solver_kwargs(target, normalized)
+    return _validate_solver_kwargs(target, normalized)
 
 
 def solve_exact_result(exact_solver, *args, **kwargs):

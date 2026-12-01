@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
-import json
 from pathlib import Path
 from time import perf_counter
 import warnings
@@ -17,7 +15,7 @@ from homopt.experiments.common.config import normalize_algorithm_config_group
 from homopt.experiments.common.runtime import resolve_runtime
 from homopt.mappings import GaugeMap
 from homopt.problems import StiefelProblem, create_constrained_pca_stiefel_config
-from homopt.utils import cast_tensors_to_dtype
+from homopt.utils import atomic_save_numpy, cast_tensors_to_dtype, stable_fingerprint
 
 
 STIEFEL_REFERENCE_CACHE_FILENAME = "stiefel_reference_context_cache.npy"
@@ -182,20 +180,24 @@ def build_stiefel_problem(params):
     return problem, runtime_device, runtime_dtype
 
 
-def build_stiefel_hom_map(problem, params, runtime_dtype):
-    mapping_params = params["mapping"]
+def build_stiefel_hom_map(problem, mapping_params, runtime_dtype):
+    """Build one Stiefel GaugeMap from its owning method configuration."""
+
+    mapping_params = dict(mapping_params)
     origin_mode = str(mapping_params.get("x_origin", "zero")).lower()
     if origin_mode != "zero":
-        raise ValueError("Only mapping.x_origin='zero' is currently supported.")
+        raise ValueError("Only mapping_config.<method>.x_origin='zero' is currently supported.")
     x_origin = torch.zeros(problem.nvar, device=problem.device, dtype=runtime_dtype)
     hom_map = GaugeMap(
         problem,
         p_norm=mapping_params.get("hom_p_norm", 2),
         x_origin=x_origin,
         smooth=bool(mapping_params.get("smooth", False)),
-        explicit_gradient_rule=mapping_params.get("hom_map_explicit_gradient_rule", "polynomial"),
+        smooth_scope=mapping_params.get("hom_map_smooth_scope", "all"),
         smooth_tie_tol=mapping_params.get("hom_map_smooth_tie_tol", 1e-7),
         smooth_temperature=mapping_params.get("hom_map_smooth_temperature", 1e-4),
+        general_bisection_epsilon=mapping_params.get("general_bisection_epsilon"),
+        general_bisection_max_iterations=mapping_params.get("general_bisection_max_iterations"),
     )
     return cast_tensors_to_dtype(hom_map.to_device(problem.device), runtime_dtype)
 
@@ -227,29 +229,14 @@ def stiefel_reference_solver_params(params):
     return solver_params
 
 
-def _jsonable(value):
-    if isinstance(value, dict):
-        return {str(key): _jsonable(val) for key, val in value.items()}
-    if isinstance(value, (list, tuple, range)):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, np.ndarray):
-        return _jsonable(value.tolist())
-    if torch.is_tensor(value):
-        return _jsonable(value.detach().cpu().numpy())
-    if isinstance(value, np.generic):
-        return value.item()
-    return value
-
-
-def stiefel_reference_cache_key(params):
+def stiefel_reference_cache_key(params, *, problem_fingerprint):
     payload = {
-        "problem_config": params.get("problem_config"),
+        "problem_fingerprint": problem_fingerprint,
         "reference_solver": stiefel_reference_solver_params(params),
         "seed": params.get("seed"),
         "initialization": params.get("initialization"),
     }
-    encoded = json.dumps(_jsonable(payload), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return stable_fingerprint(payload)
 
 
 def stiefel_reference_cache_path(output_dir, cache_reference):
@@ -287,7 +274,4 @@ def save_stiefel_reference_cache(cache_path, cache_key, payload):
             warnings.warn(f"Overwriting unreadable Stiefel reference cache {cache_path}: {exc}", RuntimeWarning)
             cache = {"version": STIEFEL_REFERENCE_CACHE_VERSION, "entries": {}}
     cache.setdefault("entries", {})[cache_key] = copy.deepcopy(payload)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cache_path.with_suffix(cache_path.suffix + ".tmp.npy")
-    np.save(tmp_path, cache, allow_pickle=True)
-    tmp_path.replace(cache_path)
+    atomic_save_numpy(cache_path, cache, allow_pickle=True)

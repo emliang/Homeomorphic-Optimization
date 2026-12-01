@@ -248,7 +248,7 @@ def save_qcqp_2d_comparison_visualizations(
         method_records[method] = row.get("record", {})
 
     trajectories = {
-        method: _trajectory_array(record.get("x_traj", record.get("x_trajectory", [])))
+        method: _trajectory_array(record.get("x_traj", []))
         for method, record in method_records.items()
     }
     nonempty_trajectories = [traj for traj in trajectories.values() if traj.size]
@@ -495,6 +495,7 @@ def save_inn_training_visualizations(
     obj_vals = _as_numpy_1d(obj_traj)
     cons_vals = _as_numpy_1d(cons_traj)
     if obj_vals.size or cons_vals.size:
+        method_label = _display_method_label("INN-PGD")
         fig, axes = plt.subplots(1, 2, figsize=PAPER_STYLE["two_panel_figsize"])
         axes[0].plot(
             np.arange(1, obj_vals.size + 1),
@@ -502,7 +503,7 @@ def save_inn_training_visualizations(
             linewidth=PAPER_STYLE["curve_linewidth"],
             color=ALGORITHM_COLORS["INN-PGD"],
         )
-        axes[0].set_title(r"Hom-PGD$^+$ objective", fontsize=PAPER_STYLE["title_fontsize"])
+        axes[0].set_title(f"{method_label} objective", fontsize=PAPER_STYLE["title_fontsize"])
         set_axis_labels(axes[0], "Iteration", "Objective")
         axes[1].plot(
             np.arange(1, cons_vals.size + 1),
@@ -511,7 +512,7 @@ def save_inn_training_visualizations(
             color=ALGORITHM_COLORS["INN-PGD"],
         )
         axes[1].set_yscale("log")
-        axes[1].set_title(r"Hom-PGD$^+$ violation", fontsize=PAPER_STYLE["title_fontsize"])
+        axes[1].set_title(f"{method_label} violation", fontsize=PAPER_STYLE["title_fontsize"])
         set_axis_labels(axes[1], "Iteration", "Max violation")
         for ax in axes:
             apply_paper_axis_style(ax)

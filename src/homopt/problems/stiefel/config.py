@@ -59,7 +59,11 @@ def _flatten_group_indices(group, n_rows, n_cols):
 
 
 def _normalize_group_norm_constraints(config, n_rows, n_cols):
-    raw_constraints = config.get("group_norm_constraints", config.get("feature_group_norms", []))
+    if "feature_group_norms" in config:
+        raise ValueError(
+            "'feature_group_norms' is retired; use 'group_norm_constraints' with explicit rows or flat_indices."
+        )
+    raw_constraints = config.get("group_norm_constraints", [])
     normalized = []
     for index, group in enumerate(raw_constraints):
         budget = float(group["budget"])
@@ -100,27 +104,12 @@ def _build_soc_constraint_tensors(nvar, *, norm_radius=None, group_norm_constrai
 
 def _normalize_pca_covariance(covariance_tensor, *, n_cols, objective_normalization=None, objective_scale=None):
     mode = "none" if objective_normalization is None else str(objective_normalization).lower()
-    aliases = {
-        "": "none",
-        "none": "none",
-        "false": "none",
-        "no": "none",
-        "off": "none",
-        "top-k-sum": "top_sum",
-        "top_k_sum": "top_sum",
-        "top_sum": "top_sum",
-        "trace": "trace",
-        "spectral": "spectral",
-        "top": "spectral",
-        "fro": "frobenius",
-        "frobenius": "frobenius",
-    }
-    if mode not in aliases:
+    allowed_modes = {"none", "top_sum", "trace", "spectral", "frobenius"}
+    if mode not in allowed_modes:
         raise ValueError(
             "objective_normalization must be one of: None, 'top_sum', "
             "'trace', 'spectral', or 'frobenius'."
         )
-    mode = aliases[mode]
 
     if objective_scale is not None:
         scale = float(objective_scale)

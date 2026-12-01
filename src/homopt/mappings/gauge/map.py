@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import torch
 
 from homopt.utils import move_tensors_to_device
@@ -19,7 +21,11 @@ from .constants import (
 from .gradients import explicit_vjp_from_state
 from .general import general_boundary_candidates
 from .math import _pairwise_max, _safe_divide
-from .state import explicit_forward_state
+from .state import (
+    explicit_forward_state,
+    select_smooth_boundary_candidates,
+    smooth_boundary_candidate_table,
+)
 
 
 class GaugeMap:
@@ -29,38 +35,69 @@ class GaugeMap:
         p_norm=2,
         x_origin=None,
         smooth=False,
-        explicit_gradient_rule="polynomial",
         smooth_tie_tol=1e-7,
         smooth_temperature=1e-4,
         general_bisection_iterations=60,
+        general_bisection_max_iterations=None,
+        general_bisection_epsilon=None,
         general_bisection_expand_steps=40,
         general_bisection_initial_radius=1.0,
         general_bisection_max_radius=1e6,
+        smooth_scope="all",
     ):
         self.constraint_set = convex_set
         self.p_norm = p_norm
         self.smooth = smooth
-        if explicit_gradient_rule not in {"implicit", "polynomial", "hybrid"}:
-            raise ValueError("explicit_gradient_rule must be 'implicit', 'polynomial', or 'hybrid'.")
-        self.explicit_gradient_rule = explicit_gradient_rule
+        # This is a property of the constraint representation, not an
+        # experiment choice.  General-convex boundaries are found by
+        # bisection and require implicit differentiation; all analytic radial
+        # candidate families use their closed-form polynomial derivative.
+        self._explicit_gradient_rule = (
+            "implicit" if self._has_general_convex_constraints() else "polynomial"
+        )
         self.smooth_tie_tol = float(smooth_tie_tol)
         if self.smooth_tie_tol < 0:
             raise ValueError("smooth_tie_tol must be nonnegative.")
         self.smooth_temperature = float(smooth_temperature)
         if self.smooth_temperature <= 0:
             raise ValueError("smooth_temperature must be positive.")
-        self.general_bisection_iterations = int(general_bisection_iterations)
+        # ``all`` is the genuine smooth surrogate over every positive radial
+        # candidate. ``active`` remains an explicit truncated approximation.
+        self.smooth_scope = str(smooth_scope).strip().lower()
+        if self.smooth_scope not in {"active", "all"}:
+            raise ValueError("smooth_scope must be one of: 'active', 'all'.")
+        max_iterations = (
+            general_bisection_iterations
+            if general_bisection_max_iterations is None
+            else general_bisection_max_iterations
+        )
+        self.general_bisection_max_iterations = int(max_iterations)
+        if self.general_bisection_max_iterations <= 0:
+            raise ValueError("general_bisection_max_iterations must be positive.")
+        # Keep the legacy attribute available to callers while making its role
+        # explicit: it is now a safety cap, not the stopping target.
+        self.general_bisection_iterations = self.general_bisection_max_iterations
         self.general_bisection_expand_steps = int(general_bisection_expand_steps)
         self.general_bisection_initial_radius = float(general_bisection_initial_radius)
         self.general_bisection_max_radius = float(general_bisection_max_radius)
+        self.general_bisection_epsilon = None
+        self.set_general_bisection_epsilon(general_bisection_epsilon)
         self._eps = 1e-12
         self._static_cache = {}
         self.last_forward_mode = "uninitialized"
         self.forward_mode_counts = {"autograd": 0, "explicit": 0}
+        self.last_general_bisection_stats = None
+        self.general_bisection_totals = self._empty_general_bisection_totals()
         if x_origin is None:
             self.center = torch.zeros(1, convex_set.nvar)
         else:
             self.center = torch.as_tensor(x_origin, dtype=torch.float32).view(1, -1)
+
+    @property
+    def explicit_gradient_rule(self):
+        """Read-only derivative rule selected from the constraint geometry."""
+
+        return self._explicit_gradient_rule
 
     def to_device(self, device):
         self._static_cache.clear()
@@ -69,8 +106,49 @@ class GaugeMap:
     def reset_forward_stats(self):
         self.last_forward_mode = "uninitialized"
         self.forward_mode_counts = {"autograd": 0, "explicit": 0}
+        self.last_general_bisection_stats = None
+        self.general_bisection_totals = self._empty_general_bisection_totals()
 
-    def forward(self, z, method="autograd", tie_tol=1e-7, return_state=False):
+    @staticmethod
+    def _empty_general_bisection_totals():
+        return {
+            "calls": 0,
+            "membership_queries": 0,
+            "iterations": 0,
+            "elapsed_time": 0.0,
+        }
+
+    def set_general_bisection_epsilon(self, epsilon):
+        """Set the optional consecutive-midpoint stopping tolerance.
+
+        ``None`` preserves the legacy fixed-iteration behavior. Callers that
+        have a shared optimization accuracy target should pass that target here
+        rather than introduce a second public tolerance.
+        """
+
+        if epsilon is None:
+            self.general_bisection_epsilon = None
+            return
+        epsilon = float(epsilon)
+        if not (0.0 < epsilon < float("inf")):
+            raise ValueError("general_bisection_epsilon must be finite and positive when provided.")
+        self.general_bisection_epsilon = epsilon
+
+    def forward(self, z, method="autograd", tie_tol=None, return_state=False):
+        """Map latent points to x-space.
+
+        ``tie_tol`` is retained only for backward compatibility. Configure
+        ``smooth_tie_tol`` on the mapping itself so one run has one recorded
+        smoothing configuration.
+        """
+
+        if tie_tol is not None:
+            warnings.warn(
+                "GaugeMap.forward(..., tie_tol=...) is deprecated and ignored; "
+                "configure smooth_tie_tol when constructing GaugeMap.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         if method == "explicit":
             if not self._supports_explicit():
                 raise NotImplementedError("GaugeMap explicit forward requires p_norm=2 and supported constraints.")
@@ -96,9 +174,9 @@ class GaugeMap:
                 z,
                 center=terms["x0"],
                 eps=float(self._eps),
-                tie_tol=float(tie_tol),
                 smooth_tie_tol=self.smooth_tie_tol if self.smooth else None,
                 smooth_temperature=self.smooth_temperature,
+                smooth_scope=self.smooth_scope,
                 A=terms.get("A"),
                 inv_slack=terms.get("inv_slack"),
                 inv_lower_denom=terms.get("inv_lower_denom"),
@@ -117,7 +195,6 @@ class GaugeMap:
                 general_grad_u=general_grad_u,
                 smooth_family_codes=smooth_family_codes,
                 smooth_candidate_index=smooth_candidate_index,
-                gradient_rule=self.explicit_gradient_rule,
             )
             self.last_forward_mode = "explicit"
             self.forward_mode_counts["explicit"] += 1
@@ -145,7 +222,7 @@ class GaugeMap:
             # Bisection selects branches with torch.where, whose traced derivative
             # treats the selected radius as locally constant.  Route the default
             # path through the implicit VJP instead of exposing that wrong gradient.
-            return self.forward(z, method="explicit", tie_tol=tie_tol, return_state=return_state)
+            return self.forward(z, method="explicit", return_state=return_state)
         scaling = self._compute_scaling(z, forward=True)
         self.last_forward_mode = "autograd"
         self.forward_mode_counts["autograd"] += 1
@@ -358,23 +435,41 @@ class GaugeMap:
     def _general_boundary_candidates(self, u, center, *, need_gradient):
         if not self._has_general_convex_constraints():
             return None, None
-        return general_boundary_candidates(
+        selected_constraint_fn = getattr(self.constraint_set, "general_convex_constraint_selected_x", None)
+        if not callable(selected_constraint_fn):
+            selected_constraint_fn = None
+        selected_gradient_fn = getattr(self.constraint_set, "general_convex_constraint_selected_gradient_x", None)
+        if not callable(selected_gradient_fn):
+            selected_gradient_fn = None
+        beta, grad_u, stats = general_boundary_candidates(
             u,
             center=center,
             constraint_fn=self.constraint_set.general_convex_constraint_x,
             gradient_fn=self.constraint_set.general_convex_constraint_gradient_x,
+            selected_constraint_fn=selected_constraint_fn,
+            selected_gradient_fn=selected_gradient_fn,
             eps=self._eps,
             initial_radius=self.general_bisection_initial_radius,
             max_radius=self.general_bisection_max_radius,
             expand_steps=self.general_bisection_expand_steps,
-            iterations=self.general_bisection_iterations,
+            iterations=self.general_bisection_max_iterations,
+            bisection_epsilon=self.general_bisection_epsilon,
             need_gradient=need_gradient,
+            return_stats=True,
         )
+        self.last_general_bisection_stats = {
+            key: value.detach() if torch.is_tensor(value) else value
+            for key, value in stats.items()
+        }
+        self.general_bisection_totals["calls"] += 1
+        self.general_bisection_totals["membership_queries"] += int(stats["membership_queries"])
+        self.general_bisection_totals["iterations"] += int(stats["iterations"].sum().detach().cpu().item())
+        self.general_bisection_totals["elapsed_time"] += float(stats["elapsed_time"])
+        return beta, grad_u
 
     def _closed_form_point_to_boundary_distance(self, u):
         terms = self._get_static_terms(u.device, u.dtype)
         batch_size = u.shape[0]
-        smooth_candidates = []
         max_alpha = None
         neg_inf = torch.tensor(float("-inf"), device=u.device, dtype=u.dtype)
         reduce_mode = "full" if self.smooth else "winner"
@@ -402,40 +497,29 @@ class GaugeMap:
             nonlocal max_alpha
             candidate = candidate.reshape(batch_size, -1)
             candidate = torch.where(candidate > self._eps, candidate, neg_inf)
-            if self.smooth:
-                smooth_candidates.append(candidate)
-                return
             candidate_max = torch.max(candidate, dim=-1, keepdim=True)[0]
             max_alpha = candidate_max if max_alpha is None else _pairwise_max(max_alpha, candidate_max)
 
-        candidate_keys = (
-            ("alpha_soc", "alpha_quad", "alpha_lin", "alpha_box_lower", "alpha_box_upper")
-            if self.smooth
-            else ("soc_beta", "quad_beta", "linear_beta", "box_lower_beta", "box_upper_beta")
-        )
-        for key in candidate_keys:
+        if self.smooth:
+            candidate_beta, _, _ = smooth_boundary_candidate_table(
+                candidate_cache,
+                general_beta=general_beta,
+                batch_size=batch_size,
+                device=u.device,
+            )
+            return select_smooth_boundary_candidates(
+                candidate_beta,
+                eps=self._eps,
+                smooth_scope=self.smooth_scope,
+                smooth_tie_tol=self.smooth_tie_tol,
+                smooth_temperature=self.smooth_temperature,
+            )["beta"].view(-1, 1)
+        for key in ("soc_beta", "quad_beta", "linear_beta", "box_lower_beta", "box_upper_beta"):
             candidate = candidate_cache.get(key)
             if candidate is not None:
                 _consume(candidate)
         if general_beta is not None:
             _consume(general_beta)
-        if self.smooth:
-            if not smooth_candidates:
-                raise ValueError("GaugeMap requires at least one supported constraint family.")
-            dist_list = torch.cat(smooth_candidates, dim=-1)
-            valid_candidate = torch.isfinite(dist_list)
-            if not valid_candidate.any(dim=-1, keepdim=True).all():
-                raise ValueError("No valid boundary candidate found for at least one sample.")
-            finite_dist = torch.where(valid_candidate, dist_list, torch.full_like(dist_list, float("-inf")))
-            hard_max = torch.max(finite_dist, dim=-1, keepdim=True)[0]
-            active_candidate = valid_candidate & (dist_list >= hard_max - self.smooth_tie_tol)
-            active_shifted = torch.where(
-                active_candidate,
-                (dist_list - hard_max) / self.smooth_temperature,
-                torch.full_like(dist_list, float("-inf")),
-            )
-            max_alpha = hard_max + self.smooth_temperature * torch.logsumexp(active_shifted, dim=-1, keepdim=True)
-            return max_alpha.view(-1, 1)
         if max_alpha is None:
             raise ValueError("GaugeMap requires at least one supported constraint family.")
         if (not torch.isfinite(max_alpha).all()) or (max_alpha <= self._eps).any():

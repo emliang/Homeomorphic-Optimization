@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-import copy
+from functools import partial
+
 import numpy as np
 import torch
 
-from homopt.problems.base import ProblemInstanceBatch, StateBackedParametricProblemBase
+from homopt.problems.base import (
+    BoundProblemBase,
+    ParametricProblemBase,
+)
 from homopt.problems.opf_cases import load_pglib_opf_case
+from homopt.problems.jcc.surrogates import normalize_jcc_lagrangian_surrogate_config
 from homopt.utils import resolve_torch_dtype
 
 try:
@@ -19,8 +24,6 @@ except ImportError as exc:  # pragma: no cover - dependency availability varies 
 else:  # pragma: no cover - simple import branch
     _PYPOWER_IMPORT_ERROR = None
 
-
-torch.set_default_dtype(torch.float32)
 EPSILON = 1e-4
 BASEMVA = 100.0
 
@@ -49,8 +52,37 @@ def _as_numpy(value):
     return np.asarray(value)
 
 
-class JCCDCOPFProblem(StateBackedParametricProblemBase):
-    """Joint chance-constrained DC optimal power flow problem."""
+def _sampled_chance_metrics(scenario_feasible, *, epsilon):
+    """Evaluate the exact finite-sample chance condition from a feasibility mask.
+
+    This is deliberately an *evaluation* quantity.  The binary feasibility
+    mask has no useful autograd path, so fixed-instance ALM uses the separate
+    ``lagrangian_constraint_x`` surrogate exposed by the bound problem below.
+    """
+
+    epsilon = float(epsilon)
+    if not 0.0 <= epsilon <= 1.0:
+        raise ValueError(f"JCC epsilon must lie in [0, 1], got {epsilon}.")
+    feasibility_rate = scenario_feasible.mean(dim=1, keepdim=True)
+    chance_residual = (1.0 - epsilon) - feasibility_rate
+    return {
+        "scenario_feasibility": scenario_feasible,
+        "feasibility_rate": feasibility_rate,
+        "chance_residual": chance_residual,
+        "chance_violation": torch.clamp(chance_residual, min=0),
+    }
+
+
+class JCCDCOPFProblem(ParametricProblemBase):
+    """Parametric joint chance-constrained DC-OPF family.
+
+    This object owns scenario sampling and the batched ``(input_params, y)``
+    learning contract only.  A fixed solver must consume the explicit
+    :class:`BoundJCCDCOPFProblem` returned by :meth:`bind_instance`, never this
+    unbound family.
+    """
+
+    name = "JCCDCOPFProblem"
 
     _RUNTIME_TENSOR_ATTRS = (
         "cost_c2",
@@ -95,11 +127,26 @@ class JCCDCOPFProblem(StateBackedParametricProblemBase):
         self._setup_matrices()
         self._setup_constraints()
         self._generate_scenarios()
-        # Keep the public problem contract usable immediately after construction:
-        # objective/constraint methods operate on tensors, not the raw NumPy
-        # arrays used only while parsing the MATPOWER case.
+        # Keep tensor data ready for sampling and batched parametric evaluation.
+        # Fixed x-space objective/constraint methods live on BoundJCCDCOPFProblem.
         self.to_device(self.device)
         self.is_parametric = True
+
+    def instance_identity_payload(self):
+        """Describe the immutable JCC family, excluding sampled scenarios.
+
+        ``config["seed"]`` only selects the default scenario draw.  Every
+        parametric training or evaluation route binds an explicit sampled
+        batch, whose metadata and input fingerprint carry that sampling seed.
+        Treating it as family state would make a held-out evaluation-seed
+        change invalidate an otherwise identical learned mapping.
+        """
+
+        payload = super().instance_identity_payload()
+        config = dict(payload.get("config") or {})
+        config.pop("seed", None)
+        payload["config"] = config
+        return payload
 
     @staticmethod
     def _load_case_data(num_bus, config):
@@ -241,29 +288,27 @@ class JCCDCOPFProblem(StateBackedParametricProblemBase):
             dtype=self.dtype,
         )
 
-    def sample_instance_batch(self, n_instances=1, seed=2025, **kwargs):
-        scenarios = self.sample_instances(n_instances, seed=seed, **kwargs)
-        return ProblemInstanceBatch(
-            family=type(self).__name__,
-            inputs=scenarios,
-            objectives=None,
-            n_instances=int(scenarios.shape[0]),
-            metadata={
-                "seed": int(seed),
-                "n_scenarios": int(self.n_scenarios),
-                "num_bus": int(self.n_bus),
-                "demand_std": float(self.config["demand_std"]),
-            },
-        )
+    def instance_batch_metadata(self, *, n_instances, seed):
+        del n_instances, seed
+        return {
+            "n_scenarios": int(self.n_scenarios),
+            "num_bus": int(self.n_bus),
+            "demand_std": float(self.config["demand_std"]),
+        }
 
-    def build_instance(self, input_data, objective_data=None):
-        del objective_data
-        bound = copy.copy(self)
-        scenarios = _as_tensor(input_data, device=self.device, dtype=self.dtype)
-        bound.demand_scenarios = scenarios
-        bound.n_scenarios = int(scenarios.shape[0])
-        bound.config = {**self.config, "n_scenarios": bound.n_scenarios}
-        return bound
+    def _build_bound_instance(
+        self,
+        input_data,
+        objective_data=None,
+        *,
+        instance_id=None,
+    ):
+        return BoundJCCDCOPFProblem(
+            self,
+            input_data,
+            objective_data=objective_data,
+            instance_id=instance_id,
+        )
 
     def _set_runtime(self, *, device, dtype):
         for attr_name in self._RUNTIME_TENSOR_ATTRS:
@@ -360,32 +405,9 @@ class JCCDCOPFProblem(StateBackedParametricProblemBase):
         theta_full[:, self.bus_to_angle_idx[:, 0]] = theta_reduced[:, self.bus_to_angle_idx[:, 1]]
         return theta_full
 
-    def objective_x(self, x):
-        P_g = x
-        total_cost = torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
-        cost_c2 = self.cost_c2.to(device=x.device, dtype=x.dtype)
-        cost_c1 = self.cost_c1.to(device=x.device, dtype=x.dtype)
-        cost_c2_slack = self.cost_c2_slack.to(device=x.device, dtype=x.dtype)
-        cost_c1_slack = self.cost_c1_slack.to(device=x.device, dtype=x.dtype)
-        non_slack_cost = torch.sum(cost_c2 * P_g * P_g, dim=-1, keepdim=True) + torch.sum(
-            cost_c1 * P_g, dim=-1, keepdim=True
-        )
-        for scenario_idx in range(self.n_scenarios):
-            P_slack = self._compute_slack_generation(P_g, scenario_idx)
-            slack_cost = cost_c2_slack * P_slack * P_slack + cost_c1_slack * P_slack
-            total_cost += slack_cost / self.n_scenarios
-        total_cost += non_slack_cost
-        return total_cost / self.n_bus
+    def _objective_for_scenario_batch(self, scenario_batch, y):
+        """Evaluate the DC-OPF objective for an explicit scenario batch."""
 
-    def objective_xy(self, input_params, y):
-        scenario_batch = self._coerce_scenario_batch(
-            input_params,
-            y.device,
-            batch_size=y.shape[0],
-            dtype=y.dtype,
-        )
-        if scenario_batch is None:
-            return self.objective_x(y)
         P_g = y
         total_cost = torch.zeros(y.shape[0], 1, device=y.device, dtype=y.dtype)
         cost_c2 = self.cost_c2.to(device=y.device, dtype=y.dtype)
@@ -402,16 +424,8 @@ class JCCDCOPFProblem(StateBackedParametricProblemBase):
         total_cost += non_slack_cost
         return total_cost / self.n_bus
 
-    def gradient_objective_x(self, x):
-        x.requires_grad = True
-        return torch.autograd.grad(self.objective_x(x), x)[0]
-
-    def constraint_x(self, x, clip=True):
-        scenario_feasible = self.compute_scenario_feasibility(x)
-        constraint = 1.0 - scenario_feasible.mean(dim=1, keepdim=True)
-        return torch.clamp(constraint, min=0) if clip else constraint
-
-    def constraint_residual_xy(self, input_params, y, clip=True):
+    def objective_xy(self, input_params, y, objective_batch=None):
+        del objective_batch
         scenario_batch = self._coerce_scenario_batch(
             input_params,
             y.device,
@@ -419,40 +433,13 @@ class JCCDCOPFProblem(StateBackedParametricProblemBase):
             dtype=y.dtype,
         )
         if scenario_batch is None:
-            return self.constraint_x(y, clip=clip)
-        scenario_feasible = self.compute_scenario_feasibility(y, scenario_batch=scenario_batch)
-        constraint = 1.0 - scenario_feasible.mean(dim=1, keepdim=True)
-        return torch.clamp(constraint, min=0) if clip else constraint
+            raise ValueError(
+                "JCCDCOPFProblem.objective_xy requires scenario inputs with shape "
+                f"(batch, {self.n_scenarios}, {self.n_bus})."
+            )
+        return self._objective_for_scenario_batch(scenario_batch, y)
 
-    def gradient_penalty_x(self, x):
-        resid = 0.5 * self.robust_constraint_x(x, clip=True) ** 2
-        return torch.autograd.grad(resid, x)[0]
-
-    def gradient_constraint_x(self, x, clip=True, dual_var=None):
-        resid = self.robust_constraint_x(x, clip)
-        grad = torch.autograd.grad(resid, x)[0]
-        return grad * dual_var
-
-    def gradient_lagrangian_x(self, x, dual_var, penalty_coef=None, proximal_coef=None, x_outer=None, method="autograd"):
-        if method == "explicit":
-            raise NotImplementedError("JCCDCOPFProblem does not provide an explicit lagrangian gradient.")
-        if method != "autograd":
-            raise NotImplementedError(f"Unsupported JCC lagrangian gradient method: {method}")
-        x_detached = x.detach().requires_grad_(True)
-        objective = self.objective_x(x_detached).view(-1)
-        residual = self.robust_constraint_x(x_detached, clip=False)
-        dual = (dual_var * residual).sum(-1)
-        if penalty_coef is not None:
-            penalty = 0.5 * float(penalty_coef) * torch.clamp(residual, min=0).square().sum(-1)
-        else:
-            penalty = 0
-        if proximal_coef is not None and x_outer is not None:
-            proximal = 0.5 * float(proximal_coef) * (x_detached - x_outer).square().sum(-1)
-        else:
-            proximal = 0
-        return torch.autograd.grad((objective + dual + penalty + proximal).sum(), x_detached, create_graph=False)[0]
-
-    def compute_scenario_k_residual(self, scenario, x, clip=True):
+    def _compute_scenario_k_residual(self, scenario, x, clip=True, smooth_abs_smoothing=None):
         P_slack = self._compute_slack_generation(x, scenario)
         theta_reduced = self._compute_theta_from_power_balance(x, scenario)
         theta_full = self._create_full_theta(theta_reduced)
@@ -464,6 +451,13 @@ class JCCDCOPFProblem(StateBackedParametricProblemBase):
         theta_max = self.theta_max.to(device=x.device, dtype=x.dtype)
         line_matrix = self.B_line_tensor.to(device=x.device, dtype=x.dtype)
         s_max = self.S_max.to(device=x.device, dtype=x.dtype)
+        line_flow = torch.matmul(theta_full, line_matrix.T)
+        if smooth_abs_smoothing is None:
+            line_magnitude = torch.abs(line_flow)
+        else:
+            smoothing = float(smooth_abs_smoothing)
+            # This is a C-infinity, conservative upper approximation of abs.
+            line_magnitude = torch.sqrt(line_flow.square() + smoothing * smoothing)
         residual = torch.cat(
             [
                 p_min.unsqueeze(0) - x,
@@ -472,51 +466,325 @@ class JCCDCOPFProblem(StateBackedParametricProblemBase):
                 P_slack - p_slack_max,
                 theta_min.unsqueeze(0) - theta_reduced,
                 theta_reduced - theta_max.unsqueeze(0),
-                torch.abs(torch.matmul(theta_full, line_matrix.T)) - s_max.unsqueeze(0),
+                line_magnitude - s_max.unsqueeze(0),
             ],
             dim=1,
         )
         return torch.clamp(residual, min=0) if clip else residual
 
-    def compute_scenario_feasibility(self, x, scenario_batch=None):
-        scenario_batch = self._coerce_scenario_batch(
-            scenario_batch,
-            x.device,
-            batch_size=x.shape[0],
-            dtype=x.dtype,
-        )
+    def _compute_scenario_feasibility(self, x, scenario_batch):
         scenario_feasible = torch.zeros(x.shape[0], self.n_scenarios, device=x.device, dtype=x.dtype)
         for scenario_idx in range(self.n_scenarios):
-            scenario_input = self.demand_scenarios[scenario_idx] if scenario_batch is None else scenario_batch[:, scenario_idx, :]
-            scenario_residual = self.compute_scenario_k_residual(scenario_input, x)
+            scenario_input = scenario_batch[:, scenario_idx, :]
+            scenario_residual = self._compute_scenario_k_residual(scenario_input, x)
             feasible = scenario_residual.max(dim=1)[0] <= EPSILON
             scenario_feasible[:, scenario_idx] = feasible.to(dtype=x.dtype)
         return scenario_feasible
 
-    def robust_constraint_x(self, x, clip=True):
-        robust_constraint = []
+    def compute_scenario_k_residual_xy(
+        self,
+        input_params,
+        y,
+        scenario_idx,
+        clip=True,
+        smooth_abs_smoothing=None,
+    ):
+        scenario_batch = self._coerce_scenario_batch(
+            input_params,
+            y.device,
+            batch_size=y.shape[0],
+            dtype=y.dtype,
+        )
+        if scenario_batch is None:
+            raise ValueError(
+                "JCCDCOPFProblem.compute_scenario_k_residual_xy requires explicit scenario inputs."
+            )
+        if not 0 <= int(scenario_idx) < self.n_scenarios:
+            raise IndexError(f"Scenario index {scenario_idx} is outside [0, {self.n_scenarios}).")
+        return self._compute_scenario_k_residual(
+            scenario_batch[:, int(scenario_idx), :],
+            y,
+            clip=clip,
+            smooth_abs_smoothing=smooth_abs_smoothing,
+        )
+
+    def compute_scenario_feasibility_xy(self, input_params, y):
+        scenario_batch = self._coerce_scenario_batch(
+            input_params,
+            y.device,
+            batch_size=y.shape[0],
+            dtype=y.dtype,
+        )
+        if scenario_batch is None:
+            raise ValueError(
+                "JCCDCOPFProblem.compute_scenario_feasibility_xy requires explicit scenario inputs."
+            )
+        return self._compute_scenario_feasibility(y, scenario_batch)
+
+    def evaluate_chance_xy(self, input_params, y):
+        """Return exact sampled-chance metrics for a parametric JCC batch."""
+
+        scenario_feasible = self.compute_scenario_feasibility_xy(input_params, y)
+        return _sampled_chance_metrics(
+            scenario_feasible,
+            epsilon=self.config["epsilon"],
+        )
+
+    def constraint_residual_xy(self, input_params, y, clip=True):
+        metrics = self.evaluate_chance_xy(input_params, y)
+        return metrics["chance_violation"] if clip else metrics["chance_residual"]
+
+
+class BoundJCCDCOPFProblem(BoundProblemBase):
+    """Fixed x-space snapshot of one sampled :class:`JCCDCOPFProblem` instance.
+
+    The snapshot owns its scenario tensor and cloned runtime data.  It does not
+    implement the parametric ``(input_params, y)`` protocol, so fixed solvers
+    and Lagrangian baselines cannot accidentally evaluate a moving family
+    instance.
+    """
+
+    name = "BoundJCCDCOPFProblem"
+    # The default preserves the historical fixed first-order baseline.  A
+    # per-run ALM configuration may instead select the smooth LSE surrogate via
+    # resolve_lagrangian_constraint; exact chance feasibility remains a
+    # separate post-run evaluation metric.
+    lagrangian_constraint_surrogate = "robust_all_scenarios_v1"
+    final_evaluation_metric = "sampled_chance_constraint_v1"
+    _RUNTIME_TENSOR_ATTRS = JCCDCOPFProblem._RUNTIME_TENSOR_ATTRS
+
+    # Shared DC-OPF mechanics are deliberately private helpers.  They carry no
+    # family/bound route semantics and operate only on the receiving object's
+    # snapshotted state.
+    _set_runtime = JCCDCOPFProblem._set_runtime
+    to_device = JCCDCOPFProblem.to_device
+    to_dtype = JCCDCOPFProblem.to_dtype
+    _precompute_mapping_matrices = JCCDCOPFProblem._precompute_mapping_matrices
+    _scenario_tensor = JCCDCOPFProblem._scenario_tensor
+    _coerce_scenario_batch = JCCDCOPFProblem._coerce_scenario_batch
+    _compute_slack_generation = JCCDCOPFProblem._compute_slack_generation
+    _compute_theta_from_power_balance = JCCDCOPFProblem._compute_theta_from_power_balance
+    _create_full_theta = JCCDCOPFProblem._create_full_theta
+    _objective_for_scenario_batch = JCCDCOPFProblem._objective_for_scenario_batch
+    _compute_scenario_k_residual = JCCDCOPFProblem._compute_scenario_k_residual
+    _compute_scenario_feasibility = JCCDCOPFProblem._compute_scenario_feasibility
+
+    def __init__(self, family, input_data, *, objective_data=None, instance_id=None):
+        super().__init__(source_family=type(family).__name__, instance_id=instance_id)
+        self._snapshot_family_state(family)
+        scenarios = _as_tensor(input_data, device=self.device, dtype=self.dtype)
+        if scenarios.ndim == 3:
+            if scenarios.shape[0] != 1:
+                raise ValueError(
+                    "A bound JCC DC-OPF problem requires exactly one scenario instance; "
+                    f"got batch size {scenarios.shape[0]}."
+                )
+            scenarios = scenarios[0]
+        if scenarios.ndim != 2 or scenarios.shape[1] != self.n_bus:
+            raise ValueError(
+                "Expected bound JCC DC-OPF scenarios with shape "
+                f"(n_scenarios, {self.n_bus}), got {tuple(scenarios.shape)}."
+            )
+        self.demand_scenarios = scenarios.detach().clone()
+        self.n_scenarios = int(scenarios.shape[0])
+        self.config = {**dict(family.config), "n_scenarios": self.n_scenarios}
+        self.objective_data = objective_data
+        self.family_name = str(getattr(family, "name", type(family).__name__))
+        # Snapshotting family.__dict__ copies the family marker too; restore the
+        # fixed-instance contract explicitly after the copy.
+        self.is_parametric = False
+        self.is_bound_instance = True
+
+    def _snapshot_family_state(self, family):
+        for attr_name, value in family.__dict__.items():
+            if torch.is_tensor(value):
+                setattr(self, attr_name, value.detach().clone())
+            elif isinstance(value, np.ndarray):
+                setattr(self, attr_name, np.array(value, copy=True))
+            elif isinstance(value, dict):
+                setattr(self, attr_name, dict(value))
+            else:
+                setattr(self, attr_name, value)
+
+    def __str__(self):
+        return (
+            f"{type(self).__name__}-{self.n_bus}-{self.n_gen_vars}-"
+            f"{self.n_scenarios}-instance-{self.instance_id}"
+        )
+
+    def _bound_scenario_batch(self, x):
+        scenario_batch = self._coerce_scenario_batch(
+            self.demand_scenarios,
+            x.device,
+            batch_size=x.shape[0],
+            dtype=x.dtype,
+        )
+        if scenario_batch is None:  # defensive: constructor validates the stored shape
+            raise RuntimeError("Bound JCC DC-OPF scenario state has an invalid shape.")
+        return scenario_batch
+
+    def objective_x(self, x):
+        return self._objective_for_scenario_batch(self._bound_scenario_batch(x), x)
+
+    def gradient_objective_x(self, x):
+        x.requires_grad = True
+        return torch.autograd.grad(self.objective_x(x), x)[0]
+
+    def compute_scenario_k_residual(self, scenario, x, clip=True, smooth_abs_smoothing=None):
+        return self._compute_scenario_k_residual(
+            scenario,
+            x,
+            clip=clip,
+            smooth_abs_smoothing=smooth_abs_smoothing,
+        )
+
+    def compute_scenario_feasibility(self, x):
+        return self._compute_scenario_feasibility(x, self._bound_scenario_batch(x))
+
+    def evaluate_chance_x(self, x):
+        """Return exact finite-sample chance metrics for this bound instance."""
+
+        scenario_feasible = self.compute_scenario_feasibility(x)
+        return _sampled_chance_metrics(
+            scenario_feasible,
+            epsilon=self.config["epsilon"],
+        )
+
+    def constraint_x(self, x, clip=True):
+        metrics = self.evaluate_chance_x(x)
+        return metrics["chance_violation"] if clip else metrics["chance_residual"]
+
+    def _all_scenario_residuals_x(self, x, *, clip, smooth_abs_smoothing=None):
+        scenario_batch = self._bound_scenario_batch(x)
+        residuals = []
         for scenario_idx in range(self.n_scenarios):
-            scenario_residual = self.compute_scenario_k_residual(self.demand_scenarios[scenario_idx], x, clip=clip)
-            robust_constraint.append(scenario_residual)
-        robust_constraint = torch.cat(robust_constraint, dim=1)
+            scenario = scenario_batch[:, scenario_idx, :]
+            residual_kwargs = {"clip": clip}
+            if smooth_abs_smoothing is not None:
+                residual_kwargs["smooth_abs_smoothing"] = smooth_abs_smoothing
+            residuals.append(
+                self.compute_scenario_k_residual(
+                    scenario,
+                    x,
+                    **residual_kwargs,
+                )
+            )
+        return torch.cat(residuals, dim=1)
+
+    def robust_constraint_x(self, x, clip=True):
+        robust_constraint = self._all_scenario_residuals_x(x, clip=clip)
         if clip:
             robust_constraint = robust_constraint.clamp(min=0)
         max_violation = robust_constraint.max(1, keepdim=True)[0]
         return torch.clamp(max_violation, min=0) if clip else max_violation
 
+    def smooth_constraint_x(self, x, *, temperature, abs_smoothing, clip=True):
+        """Return a C-infinity conservative LSE surrogate of robust feasibility.
 
-def solve_jcc_dcopt(num_bus=30, problem_config=None, solver_config=None):
-    from homopt.solvers import JCCDCOPFSolver
+        It replaces line-flow ``abs`` by ``sqrt(flow**2 + delta**2)`` and the
+        global hard maximum by ``tau * logsumexp``.  This changes only the
+        ALM optimization channel; :meth:`constraint_x` remains the exact
+        sampled chance evaluation.
+        """
 
-    problem = JCCDCOPFProblem(num_bus=num_bus, config=problem_config)
-    solver = JCCDCOPFSolver(problem, solver_config=solver_config)
-    results = solver.solve()
-    return problem, solver, results
+        options = normalize_jcc_lagrangian_surrogate_config(
+            {
+                "lagrangian_surrogate": "smooth",
+                "smooth_surrogate_temperature": temperature,
+                "smooth_surrogate_abs_smoothing": abs_smoothing,
+            }
+        )
+        temperature = options["smooth_surrogate_temperature"]
+        abs_smoothing = options["smooth_surrogate_abs_smoothing"]
+        raw_residuals = self._all_scenario_residuals_x(
+            x,
+            clip=False,
+            smooth_abs_smoothing=abs_smoothing,
+        )
+        signed_residual = temperature * torch.logsumexp(raw_residuals / temperature, dim=1, keepdim=True)
+        # ``clip=True`` preserves the common fixed-problem violation contract.
+        # The signed surrogate remains C-infinity; its squared positive-part
+        # ALM penalty is continuously differentiable at zero.
+        return torch.clamp(signed_residual, min=0) if clip else signed_residual
+
+    def lagrangian_constraint_x(self, x, clip=True):
+        """Return the backward-compatible robust JCC ALM surrogate."""
+
+        return self.robust_constraint_x(x, clip=clip)
+
+    def resolve_lagrangian_constraint(self, params):
+        """Choose robust or strictly smooth ALM surrogate for this optimizer run."""
+
+        options = normalize_jcc_lagrangian_surrogate_config(params)
+        if options["lagrangian_surrogate"] == "robust":
+            return {
+                "residual_fn": self.robust_constraint_x,
+                "name": "robust_all_scenarios_v1",
+                "metadata": {"lagrangian_surrogate_mode": "robust"},
+            }
+        temperature = options["smooth_surrogate_temperature"]
+        abs_smoothing = options["smooth_surrogate_abs_smoothing"]
+        residual_width = 2 * self.n_gen_vars + 2 + 2 * self.n_angle_vars + self.n_branch
+        return {
+            "residual_fn": partial(
+                self.smooth_constraint_x,
+                temperature=temperature,
+                abs_smoothing=abs_smoothing,
+            ),
+            "name": "smooth_lse_sqrtabs_all_scenarios_v1",
+            "metadata": {
+                "lagrangian_surrogate_mode": "smooth",
+                "smooth_surrogate_temperature": temperature,
+                "smooth_surrogate_abs_smoothing": abs_smoothing,
+                "smooth_surrogate_component_count": int(self.n_scenarios * residual_width),
+            },
+        }
+
+    def gradient_penalty_x(self, x, *, lagrangian_constraint=None):
+        constraint_fn = self.lagrangian_constraint_x if lagrangian_constraint is None else lagrangian_constraint
+        resid = 0.5 * constraint_fn(x, clip=True) ** 2
+        return torch.autograd.grad(resid, x)[0]
+
+    def gradient_constraint_x(self, x, clip=True, dual_var=None, *, lagrangian_constraint=None):
+        constraint_fn = self.lagrangian_constraint_x if lagrangian_constraint is None else lagrangian_constraint
+        resid = constraint_fn(x, clip)
+        grad = torch.autograd.grad(resid, x)[0]
+        return grad * dual_var
+
+    def gradient_lagrangian_x(
+        self,
+        x,
+        dual_var,
+        penalty_coef=None,
+        proximal_coef=None,
+        x_outer=None,
+        method="autograd",
+        lagrangian_constraint=None,
+    ):
+        if method == "explicit":
+            raise NotImplementedError("BoundJCCDCOPFProblem does not provide an explicit lagrangian gradient.")
+        if method != "autograd":
+            raise NotImplementedError(f"Unsupported JCC lagrangian gradient method: {method}")
+        x_detached = x.detach().requires_grad_(True)
+        constraint_fn = self.lagrangian_constraint_x if lagrangian_constraint is None else lagrangian_constraint
+        objective = self.objective_x(x_detached).view(-1)
+        residual = constraint_fn(x_detached, clip=False)
+        dual = (dual_var * residual).sum(-1)
+        if penalty_coef is not None:
+            violation = constraint_fn(x_detached, clip=True)
+            penalty = 0.5 * float(penalty_coef) * violation.square().sum(-1)
+        else:
+            penalty = 0
+        if proximal_coef is not None and x_outer is not None:
+            proximal = 0.5 * float(proximal_coef) * (x_detached - x_outer).square().sum(-1)
+        else:
+            proximal = 0
+        return torch.autograd.grad((objective + dual + penalty + proximal).sum(), x_detached, create_graph=False)[0]
 
 
 __all__ = [
     "EPSILON",
     "BASEMVA",
+    "BoundJCCDCOPFProblem",
     "JCCDCOPFProblem",
-    "solve_jcc_dcopt",
 ]

@@ -3,12 +3,18 @@
 import numpy as np
 import torch
 
-from homopt.problems.base import TensorRuntimeMixin
+from homopt.utils.random import make_numpy_rng
+from homopt.problems.base import BaseProblem, TensorRuntimeMixin
+from homopt.problems.calculus import (
+    autograd_penalty_gradient,
+    autograd_radial_dual_gradient,
+    radial_primal_payoff,
+)
 
 from .core import _square
 
 
-class MaxCutSDP(TensorRuntimeMixin):
+class MaxCutSDP(BaseProblem, TensorRuntimeMixin):
     def __init__(self, config) -> None:
         """
         standard Max-Cut SDP formulation:
@@ -47,6 +53,13 @@ class MaxCutSDP(TensorRuntimeMixin):
 
     def __str__(self):
         return 'MaxCutSDP'
+
+    def instance_identity_payload(self):
+        return {
+            "num_node": self.num_node,
+            "edge_index": self.edge_index,
+            "weights": self.weights,
+        }
 
     def objective_x(self, x):
         return -torch.sum(self.weights * (1 - x[:, self.edge_index]), dim=1, keepdim=True) / 2
@@ -115,10 +128,7 @@ class MaxCutSDP(TensorRuntimeMixin):
         return grad
 
     def gradient_penalty_x(self, x):
-        x_detached = x.detach().requires_grad_(True)
-        violation = 0.5 * _square(self.constraint_x(x_detached, clip=True)).sum(-1)
-        grad = torch.autograd.grad(violation, x_detached, create_graph=False)[0]
-        return grad
+        return autograd_penalty_gradient(self, x)
 
     def objective_z(self, z, hom_map=None, hom_map_method="autograd"):
         """Compute objective in transformed space
@@ -158,10 +168,7 @@ class MaxCutSDP(TensorRuntimeMixin):
 
     def radial_primal_obj(self, x, hom_map=None):
         """Positive radial primal payoff used by the generalized RD baseline."""
-        if hom_map is None:
-            raise ValueError('hom_map is None')
-        center = hom_map.center.to(device=x.device, dtype=x.dtype)
-        return 1 + self.objective_x(center) - self.objective_x(x)
+        return radial_primal_payoff(self, x, hom_map)
 
     def radial_dual_objective(self, x, hom_map=None):
         """Generalized radial dual objective using the active feasible-set gauge."""
@@ -176,13 +183,7 @@ class MaxCutSDP(TensorRuntimeMixin):
 
     def radial_dual_objective_gradient(self, x, hom_map=None, method="autograd"):
         """Compute a subgradient of the generalized radial dual objective."""
-        if hom_map is None:
-            raise ValueError('hom_map is None')
-        if method == 'autograd':
-            x_detached = x.detach().requires_grad_(True)
-            obj = self.radial_dual_objective(x_detached, hom_map)
-            return torch.autograd.grad(obj, x_detached, create_graph=False)[0]
-        raise NotImplementedError
+        return autograd_radial_dual_gradient(self, x, hom_map, method)
 
 class BMSDP(MaxCutSDP):
     def __init__(self, config, rank=1) -> None:
@@ -314,24 +315,7 @@ class BMSDP(MaxCutSDP):
     #     return grad
 
     def gradient_penalty_x(self, x):
-        # batch_size = x.shape[0]
-        # x_reshaped = x.view(batch_size, self.num_node, self.rank)
-        # # X = x @ x^T
-        # X = torch.matmul(x_reshaped, x_reshaped.transpose(1, 2))
-        # # Diagonal violation: diag(X) - 1
-        # diag_elements = torch.diagonal(X, dim1=1, dim2=2)  # (batch_size, num_node)
-        # diag_violation = diag_elements - 1  # (batch_size, num_node)
-        # # Explicit gradient computation
-        # # For penalty L = sum_i (X_ii - 1)^2
-        # # dL/dx_ik = 4 * (X_ii - 1) * x_ik
-        # # Broadcast diag_violation to match x_reshaped dimensions
-        # grad_reshaped = 4 * diag_violation.unsqueeze(-1) * x_reshaped  # (batch_size, num_node, rank)
-        # # Flatten back to original shape
-        # grad = grad_reshaped.view(batch_size, -1)
-        x_detached = x.detach().requires_grad_(True)
-        violation = 0.5 * _square(self.constraint_x(x_detached)).sum(-1)
-        grad = torch.autograd.grad(violation, x_detached, create_graph=False)[0]
-        return grad
+        return autograd_penalty_gradient(self, x)
 
 
 def create_maxcut_problem(para):
@@ -349,7 +333,7 @@ def create_maxcut_problem(para):
         'alpha': alpha,
     }
     use_weights = para.get('use_weights', False)
-    np.random.seed(para['seed'])
+    rng = make_numpy_rng(para.get("seed"))
     try:
         import networkx as nx
     except ImportError as exc:
@@ -360,7 +344,7 @@ def create_maxcut_problem(para):
     Graph = nx.erdos_renyi_graph(n, alpha, seed=para['seed'])
     edge = list(Graph.edges())
     if use_weights:
-        edge_weight = np.random.rand(len(edge))
+        edge_weight = rng.rand(len(edge))
     else:
         edge_weight = np.ones(len(edge))
     config['edge'] = edge

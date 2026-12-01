@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from time import perf_counter
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
 
-from .attack import PGDAttack
-from .common import _load_model_for_dataset, _save_checkpoint_artifact, _save_json, _select_device
-from .config import _build_attack_weight_matrix, _normalized_attack_config
-from .data import get_model_checkpoint, load_data
-from .selection import _filter_correctly_classified_indices, find_accurately_classified_samples
-from homopt.experiments.common.io import ensure_dir
-from homopt.utils import set_global_seed
+from homopt.learning.adversarial.attack import PGDAttack
+from homopt.learning.adversarial.common import _load_model_for_dataset, _save_checkpoint_artifact, _save_json, _select_device
+from homopt.learning.adversarial.config import _build_attack_weight_matrix, _normalized_attack_config
+from homopt.learning.adversarial.data import get_model_checkpoint, load_data
+from homopt.learning.adversarial.selection import _filter_correctly_classified_indices, find_accurately_classified_samples
+from homopt.utils import ensure_dir, set_global_seed, synchronized_perf_counter
 
 
 def evaluate_adversarial_attacks(
@@ -78,7 +76,7 @@ def evaluate_adversarial_attacks(
     results = {}
     for name, hom in (("pgd", False), ("hom_pgd", True)):
         attacker = PGDAttack(model, device, hom=hom)
-        start = perf_counter()
+        start = synchronized_perf_counter(device)
         clean_accuracy, adv_accuracy, success_rate, perturb_detail = attacker.evaluate_attack_success(
             model,
             test_loader,
@@ -90,7 +88,7 @@ def evaluate_adversarial_attacks(
             optimizer_name=attack_cfg["optimizer"],
             return_details=True,
         )
-        elapsed = perf_counter() - start
+        elapsed = synchronized_perf_counter(device) - start
         results[name] = {
             "clean_accuracy": clean_accuracy,
             "adversarial_accuracy": adv_accuracy,

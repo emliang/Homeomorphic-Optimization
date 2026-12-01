@@ -16,6 +16,25 @@ SCALAR_TIMING_FIELDS = (
 )
 SEQUENCE_TIMING_FIELDS = ("outer_iter_time", "inner_iter_time", "solver_iter_time")
 
+
+def _add_inner_step_time_summary(summary, record):
+    """Summarize actual ALM inner steps without redefining legacy timing fields."""
+
+    counts = np.asarray(record.get("inner_step_counts", []), dtype=float).reshape(-1)
+    if not counts.size:
+        return
+    if not np.isfinite(counts).all() or (counts < 0).any() or not np.equal(counts, np.floor(counts)).all():
+        raise ValueError("inner_step_counts must contain finite nonnegative integers.")
+    inner_times = np.asarray(record.get("inner_iter_time", []), dtype=float).reshape(-1)
+    if inner_times.size and inner_times.size != counts.size:
+        raise ValueError(
+            "inner_step_counts and inner_iter_time must have one entry per completed outer iteration."
+        )
+    total_steps = int(counts.sum())
+    summary["total_inner_steps"] = total_steps
+    if total_steps and inner_times.size:
+        summary["mean_inner_step_time"] = float(inner_times.sum()) / total_steps
+
 def _add_timing_summary(summary, record):
     for key in SCALAR_TIMING_FIELDS:
         if record.get(key) is not None:
@@ -23,9 +42,9 @@ def _add_timing_summary(summary, record):
     for key in SEQUENCE_TIMING_FIELDS:
         values = np.asarray(record.get(key, []), dtype=float).reshape(-1)
         if values.size:
-            summary[key] = values.tolist()
             summary[f"total_{key}"] = float(values.sum())
             summary[f"mean_{key}"] = float(values.mean())
+    _add_inner_step_time_summary(summary, record)
 
 
 def summarize_run_record(record, *, reference_objective=None, include_total_iter_time=False):
@@ -38,6 +57,13 @@ def summarize_run_record(record, *, reference_objective=None, include_total_iter
     }
     if include_total_iter_time:
         summary["total_iter_time"] = float(sum(record["iter_time"]))
+    for key in (
+        "returned_point_kind",
+        "returned_point_selection_metric",
+        "returned_point_iteration",
+    ):
+        if key in record:
+            summary[key] = record[key]
     _add_timing_summary(summary, record)
     if reference_objective is not None:
         if abs(float(reference_objective)) <= 1e-12:
@@ -45,36 +71,6 @@ def summarize_run_record(record, *, reference_objective=None, include_total_iter
         else:
             summary["objective_gap"] = float(abs(final_objective - float(reference_objective)) / abs(float(reference_objective)))
     return summary
-
-
-def ensure_record_violation_split(problem, record):
-    """Add explicit split violation trajectories when scalar scope is unambiguous."""
-
-    if record.get("eq_violation_traj") is not None and record.get("ineq_violation_traj") is not None:
-        return record
-    extras = record.get("extras", {}) or {}
-    if extras.get("eq_violation_traj") is not None and extras.get("ineq_violation_traj") is not None:
-        return record
-    full = record.get("cons_traj", extras.get("full_violation_traj", record.get("violation")))
-    if full is None:
-        return record
-    full = np.asarray(full, dtype=float).reshape(-1)
-    eq_cons = getattr(problem, "eq_cons", None)
-    ineq_cons = getattr(problem, "ineq_cons", None)
-    has_eq = bool(list(eq_cons or [])) if eq_cons is not None else int(getattr(problem, "n_eq", 0) or 0) > 0
-    if ineq_cons is None and hasattr(problem, "ineq_cons"):
-        has_ineq = False
-    else:
-        has_ineq = bool(list(ineq_cons or [])) if ineq_cons is not None else int(getattr(problem, "ncon", 0) or 0) > int(getattr(problem, "n_eq", 0) or 0)
-    if has_ineq and not has_eq:
-        record["ineq_violation_traj"] = full
-        record["eq_violation_traj"] = np.zeros_like(full)
-        record["violation_scope"] = "inequality"
-    elif has_eq and not has_ineq:
-        record["eq_violation_traj"] = full
-        record["ineq_violation_traj"] = np.zeros_like(full)
-        record["violation_scope"] = "equality"
-    return record
 
 
 def run_algorithm_suite(algorithms, run_record, summarize_record):

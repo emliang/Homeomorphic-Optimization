@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from .data import get_model_checkpoint
 from .evaluation import evaluate_adversarial_attacks
+from homopt.learning.adversarial.data import get_model_checkpoint
 from homopt.learning.training.adversarial import train_adversarial_model
 from homopt.viz.adversarial import visualize_adversarial_attacks
 
@@ -27,14 +27,13 @@ def adversarial_attack_workflow(
     attack_overrides=None,
     seed=42,
     device=None,
-    dtype=None,
     download=True,
     output_dir=None,
     verbose=False,
     train_log_every=1,
 ):
     """Run the package-native adversarial workflow for the old 1.3 family."""
-    del dtype
+    attack_overrides = dict(attack_overrides or {})
 
     if run_all:
         train = attack = visualize = True
@@ -124,7 +123,7 @@ def adversarial_attack_workflow(
         "objective": objective,
         "feasible": feasible,
         "artifacts": artifacts,
-        **metrics,
+        "metrics": metrics,
     }
 
 
